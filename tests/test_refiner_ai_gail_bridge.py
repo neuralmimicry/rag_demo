@@ -563,3 +563,177 @@ def test_orchestration_status_proxies_to_gail(monkeypatch):
         "probe_engines": True,
         "probe_providers": False,
     }
+
+
+def _gail_input_budget_chars(context_window, max_tokens, *, chars_per_token=3, margin=1024, floor=2048):
+    """Mirror Gail's prompt_budget arithmetic for the input side of a request."""
+    margin = min(margin, context_window // 4)
+    available_input = context_window - margin
+    input_floor = min(floor, available_input)
+    maximum_output = max(1, context_window - margin - input_floor)
+    output = min(max_tokens if max_tokens is not None else 16_384, maximum_output)
+    input_budget = min(max(context_window - output - margin, input_floor), available_input)
+    return input_budget * chars_per_token
+
+
+def _capture_gail_complete(monkeypatch, *, response=None):
+    from refiner import refiner_ai_gail
+
+    captured = {}
+
+    def _fake_post(url, *, headers, json_payload, timeout, max_retries):
+        captured["json_payload"] = json_payload
+        return _FakeResponse(
+            response
+            or {"text": "{}", "provider": "openai", "model": "qwen3.5:9b", "latency_ms": 5}
+        )
+
+    monkeypatch.setattr(refiner_ai_gail, "_http_post", _fake_post)
+    return captured
+
+
+def test_gail_provider_reserves_prompt_room_before_output_in_local_context(monkeypatch):
+    # Regression: project_solver sent max_tokens=16384 to a 16,384-token local
+    # model.  Gail kept that output budget and middle-truncated the ~19.5k
+    # character planner prompt to ~5.4k characters, removing the JSON plan
+    # schema, so every plan came back without step types.
+    _enable_gail(monkeypatch)
+    monkeypatch.setenv("REFINER_GAIL_CONTEXT_WINDOW", "16384")
+    captured = _capture_gail_complete(monkeypatch)
+    system = "S" * 228
+    user = "Project tree...\n" + "x" * (19_343 - 16)
+
+    provider = build_workflow_provider(
+        workflow="project_solver",
+        role="planner",
+        preferred_provider="openai",
+        preferred_model="qwen3.5:9b",
+    )
+    provider.predict([{"role": "user", "content": user}], system=system, max_tokens=16_384)
+
+    sent = captured["json_payload"]
+    prompt_tokens = -(-(len(system) + len(user)) // 3)
+    assert sent["max_tokens"] == 16_384 - 1024 - 128 - prompt_tokens
+    assert sent["messages"][0]["content"] == user
+    # With the bounded output budget Gail's compaction leaves the prompt intact.
+    assert _gail_input_budget_chars(16_384, sent["max_tokens"]) >= len(system) + len(user)
+    # The unbounded request is the production failure: Gail's input budget
+    # collapses to its 2,048-token floor (6,144 characters).
+    assert _gail_input_budget_chars(16_384, 16_384) == 6_144
+
+
+def test_gail_provider_never_raises_a_small_output_budget(monkeypatch):
+    _enable_gail(monkeypatch)
+    monkeypatch.setenv("REFINER_GAIL_CONTEXT_WINDOW", "16384")
+    captured = _capture_gail_complete(monkeypatch)
+
+    provider = get_provider("openai", model="qwen3.5:9b")
+    provider.predict([{"role": "user", "content": "x" * 30_000}], max_tokens=256)
+
+    assert captured["json_payload"]["max_tokens"] == 256
+
+
+def test_gail_provider_keeps_minimum_output_when_prompt_fills_window(monkeypatch):
+    _enable_gail(monkeypatch)
+    monkeypatch.setenv("REFINER_GAIL_CONTEXT_WINDOW", "16384")
+    captured = _capture_gail_complete(monkeypatch)
+
+    provider = get_provider("openai", model="qwen3.5:9b")
+    provider.predict([{"role": "user", "content": "x" * 60_000}], max_tokens=16_384)
+
+    assert captured["json_payload"]["max_tokens"] == 2048
+
+
+def test_gail_provider_bounds_default_output_and_counts_text_parts(monkeypatch):
+    _enable_gail(monkeypatch)
+    monkeypatch.setenv("REFINER_GAIL_CONTEXT_WINDOW", "16384")
+    captured = _capture_gail_complete(monkeypatch)
+
+    provider = get_provider("openai", model="qwen3.5:9b")
+    provider.predict(
+        [{"role": "user", "content": [{"type": "text", "text": "y" * 9_000}]}],
+        max_tokens=None,
+    )
+
+    assert captured["json_payload"]["max_tokens"] == 16_384 - 1024 - 128 - 3_000
+
+
+def test_gail_provider_leaves_budget_unchanged_when_window_is_large(monkeypatch):
+    _enable_gail(monkeypatch)
+    monkeypatch.delenv("REFINER_GAIL_CONTEXT_WINDOW", raising=False)
+    monkeypatch.delenv("GAIL_CONTEXT_WINDOW", raising=False)
+    captured = _capture_gail_complete(monkeypatch)
+
+    provider = get_provider("openai", model="gpt-4o-mini")
+    provider.predict([{"role": "user", "content": "x" * 20_000}], max_tokens=None)
+    assert captured["json_payload"]["max_tokens"] is None
+
+    provider.predict([{"role": "user", "content": "x" * 20_000}], max_tokens=16_384)
+    assert captured["json_payload"]["max_tokens"] == 16_384
+
+
+def _usage_events_for(monkeypatch, response):
+    _enable_gail(monkeypatch)
+    _capture_gail_complete(monkeypatch, response=response)
+    events = []
+
+    def _callback(event):
+        if isinstance(event, dict) and event.get("type") == "token_usage":
+            events.append(event)
+
+    provider = build_workflow_provider(
+        workflow="project_solver",
+        role="planner",
+        preferred_provider="openai",
+        preferred_model="qwen3.5:9b",
+    )
+    register_event_callback(_callback)
+    try:
+        provider.predict([{"role": "user", "content": "Plan the fix."}])
+    finally:
+        unregister_event_callback(_callback)
+    return events
+
+
+def test_gail_provider_records_gail_normalised_usage(monkeypatch):
+    # Gail's /v1/llm/complete returns usage as TokenUsage {prompt, completion,
+    # total, cached, cost}; Refiner previously only read *_tokens keys and
+    # recorded every Gail call as zero tokens.
+    events = _usage_events_for(
+        monkeypatch,
+        {
+            "text": "{}",
+            "provider": "openai",
+            "model": "qwen3.5:9b",
+            "latency_ms": 41_454,
+            "usage": {"prompt": 1336, "completion": 777, "total": 2113, "cached": None, "cost": None},
+        },
+    )
+
+    assert len(events) == 1
+    assert events[0]["usage"] == {"prompt": 1336, "completion": 777, "total": 2113, "cached": None}
+    assert events[0]["running_total"]["total"] >= 2113
+
+
+def test_gail_provider_falls_back_to_upstream_usage(monkeypatch):
+    events = _usage_events_for(
+        monkeypatch,
+        {
+            "text": "{}",
+            "provider": "openai",
+            "model": "qwen3.5:9b",
+            "latency_ms": 5,
+            "usage": None,
+            "raw": {
+                "usage": {
+                    "prompt_tokens": 4753,
+                    "completion_tokens": 1763,
+                    "total_tokens": 6516,
+                    "prompt_tokens_details": {"cached_tokens": 4},
+                }
+            },
+        },
+    )
+
+    assert len(events) == 1
+    assert events[0]["usage"] == {"prompt": 4753, "completion": 1763, "total": 6516, "cached": 4}
