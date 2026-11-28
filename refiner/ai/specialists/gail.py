@@ -106,6 +106,91 @@ def gail_workflow_preserve_provider_hints() -> bool:
     return _env_bool("REFINER_GAIL_WORKFLOW_PRESERVE_PROVIDER_HINTS", False)
 
 
+# Gail substitutes this output budget when a request omits max_tokens.
+GAIL_DEFAULT_OUTPUT_TOKENS = 16_384
+
+
+def gail_prompt_chars_per_token() -> int:
+    """Characters per token used to estimate prompt size (Gail's default is 3)."""
+    return max(1, _env_int("REFINER_GAIL_PROMPT_CHARS_PER_TOKEN", 3))
+
+
+def gail_prompt_safety_margin_tokens() -> int:
+    """Chat-template and tokeniser margin (Gail reserves 1,024 tokens by default)."""
+    return max(0, _env_int("REFINER_GAIL_PROMPT_SAFETY_MARGIN_TOKENS", 1024))
+
+
+def gail_prompt_headroom_tokens() -> int:
+    """Extra input headroom so small estimator differences never trigger compaction."""
+    return max(0, _env_int("REFINER_GAIL_PROMPT_HEADROOM_TOKENS", 128))
+
+
+def gail_min_output_tokens() -> int:
+    """Smallest output budget Refiner keeps when a prompt nearly fills the window."""
+    return max(1, _env_int("REFINER_GAIL_MIN_OUTPUT_TOKENS", 2048))
+
+
+def _message_text_chars(messages: Sequence[Dict[str, Any]]) -> int:
+    total = 0
+    for message in messages or []:
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            total += len(content)
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    total += len(part["text"])
+    return total
+
+
+def bound_output_tokens_for_context(
+    max_tokens: Optional[int],
+    *,
+    system: Optional[str],
+    messages: Sequence[Dict[str, Any]],
+    context_window: int,
+) -> Optional[int]:
+    """Cap ``max_tokens`` so the prompt and the output fit one context window.
+
+    Gail compacts any request whose estimated input plus ``max_tokens`` exceeds
+    the selected model's context window.  It keeps the requested output budget
+    and shortens the prompt in the middle, down to a 2,048-token input floor.
+    With a 16,384-token local model, a 16,384-token output request therefore
+    reduced every ~20k-character project-solver prompt to its first and last
+    ~2,700 characters: the JSON plan schema, the requirements and the work
+    item were dropped, and the planner returned untyped steps that the solver
+    rejected as "no actionable steps".
+
+    The prompt is the part a caller cannot recover from, so reserve it first
+    and give the output whatever remains, using the same conservative
+    estimate as Gail.  A caller's smaller budget is never raised, and ``None``
+    is kept when Gail's default output budget already fits.
+    """
+    requested = GAIL_DEFAULT_OUTPUT_TOKENS if max_tokens is None else int(max_tokens)
+    if requested <= 0:
+        return max_tokens
+    window = max(1, int(context_window))
+    chars_per_token = gail_prompt_chars_per_token()
+    input_chars = len(system or "") + _message_text_chars(messages)
+    input_tokens = -(-input_chars // chars_per_token)
+    margin = min(gail_prompt_safety_margin_tokens(), window // 4)
+    available = window - margin - gail_prompt_headroom_tokens() - input_tokens
+    bound = max(min(gail_min_output_tokens(), requested), available)
+    if requested <= bound:
+        return max_tokens
+    logger.info(
+        "Bounded Gail output budget from %s to %s tokens to keep an estimated %s-token prompt "
+        "inside the %s-token context window.",
+        requested,
+        bound,
+        input_tokens,
+        window,
+    )
+    return bound
+
+
 def gail_status(*, candidate_limit: int = 20, probe_engines: bool = False, probe_providers: bool = False) -> Dict[str, Any]:
     client = _require_gail_client()
     query = f"limit={max(1, int(candidate_limit))}&probe_engines={str(bool(probe_engines)).lower()}&probe_providers={str(bool(probe_providers)).lower()}"
@@ -186,6 +271,12 @@ class GailProvider(LLMProvider):
         reasoning_effort: Optional[str] = None,
     ) -> LLMResponse:
         request_timeout = gail_request_timeout(timeout)
+        max_tokens = bound_output_tokens_for_context(
+            max_tokens,
+            system=system,
+            messages=messages,
+            context_window=self.get_context_window(),
+        )
         if self.gail_mode == "workflow" or gail_route_direct_requests():
             payload = self._build_completion_payload(
                 messages=messages,
@@ -225,7 +316,7 @@ class GailProvider(LLMProvider):
         _log_token_usage(
             response.provider or self.gail_source_provider,
             response.model or self.gail_source_model or self.model,
-            _extract_openai_usage(data),
+            _gail_response_usage(data),
         )
         self.model = response.model or self.model
         return response
@@ -576,6 +667,18 @@ def _payload_indicates_quota(payload: Any) -> bool:
         or "status:429" in compact
         or 'status":429' in compact
     )
+
+
+def _gail_response_usage(data: Dict[str, Any]) -> Optional[Dict[str, Optional[int]]]:
+    """Read Gail's normalised usage, falling back to the upstream provider body."""
+    usage = _extract_openai_usage(data)
+    if usage and any(value is not None for value in usage.values()):
+        return usage
+    raw = data.get("raw") if isinstance(data, dict) else None
+    raw_usage = _extract_openai_usage(raw) if isinstance(raw, dict) else None
+    if raw_usage and any(value is not None for value in raw_usage.values()):
+        return raw_usage
+    return usage
 
 
 def _optional_int(value: Any) -> Optional[int]:

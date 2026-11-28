@@ -439,19 +439,30 @@ def _extract_openai_usage(data: Dict[str, Any]) -> Optional[Dict[str, Optional[i
     usage = data.get("usage")
     if not isinstance(usage, dict):
         return None
+    # OpenAI Responses (input/output_tokens), OpenAI Chat Completions
+    # (prompt/completion_tokens) and Gail's normalised TokenUsage
+    # (prompt/completion/total/cached) all reach this extractor.
     prompt = _coerce_int(usage.get("input_tokens"))
     if prompt is None:
         prompt = _coerce_int(usage.get("prompt_tokens"))
+    if prompt is None:
+        prompt = _coerce_int(usage.get("prompt"))
     completion = _coerce_int(usage.get("output_tokens"))
     if completion is None:
         completion = _coerce_int(usage.get("completion_tokens"))
+    if completion is None:
+        completion = _coerce_int(usage.get("completion"))
     total = _coerce_int(usage.get("total_tokens"))
+    if total is None:
+        total = _coerce_int(usage.get("total"))
     if total is None and (prompt is not None or completion is not None):
         total = (prompt or 0) + (completion or 0)
     cached = None
     details = usage.get("prompt_tokens_details")
     if isinstance(details, dict):
         cached = _coerce_int(details.get("cached_tokens"))
+    if cached is None:
+        cached = _coerce_int(usage.get("cached"))
     return {"prompt": prompt, "completion": completion, "total": total, "cached": cached}
 
 
