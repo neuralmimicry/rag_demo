@@ -57,6 +57,9 @@ Refiner environment variables:
   HEALTH_TIMEOUT_SEC        Startup health timeout in seconds (default: 60).
   RESTART_BACKOFF_SEC       Restart delay in seconds (default: 3).
   MAX_RESTARTS              Max automatic restarts; 0 = infinite (default: 0).
+  REFINER_REQUIRE_STT       With an external nmstt, wait for it before starting
+                            Refiner (default: 0). Off: Refiner starts after one
+                            HEALTH_TIMEOUT_SEC wait and reports STT unavailable.
 USAGE
 }
 
@@ -345,6 +348,8 @@ LOG_DIR="${LOG_DIR:-${ROOT_DIR}/job_data/logs}"
 HEALTH_TIMEOUT_SEC="${HEALTH_TIMEOUT_SEC:-60}"
 RESTART_BACKOFF_SEC="${RESTART_BACKOFF_SEC:-3}"
 MAX_RESTARTS="${MAX_RESTARTS:-0}"
+REFINER_REQUIRE_STT="${REFINER_REQUIRE_STT:-0}"
+EXTERNAL_NMSTT_WAITED=0
 
 nmstt_host="${NMSTT_BIND%%:*}"
 nmstt_port="${NMSTT_BIND##*:}"
@@ -450,9 +455,25 @@ start_nmstt() {
   wait_for_http_with_pid "${NMSTT_HEALTH_URL}" "nmstt" "${NMSTT_PID}" "${HEALTH_TIMEOUT_SEC}"
 }
 
+# An external nmstt only provides speech-to-text. Unless REFINER_REQUIRE_STT
+# is set, Refiner starts without it after one bounded wait (its health
+# endpoint then reports stt=unavailable), so an STT outage does not take the
+# whole API down. Later restarts do not wait again.
 wait_for_external_nmstt() {
+  if (( EXTERNAL_NMSTT_WAITED == 1 )) && ! flag_enabled "${REFINER_REQUIRE_STT}"; then
+    return 0
+  fi
   log "Waiting for externally managed nmstt at ${NMSTT_HEALTH_URL}"
-  wait_for_http_endpoint "${NMSTT_HEALTH_URL}" "nmstt" "${HEALTH_TIMEOUT_SEC}"
+  if wait_for_http_endpoint "${NMSTT_HEALTH_URL}" "nmstt" "${HEALTH_TIMEOUT_SEC}"; then
+    EXTERNAL_NMSTT_WAITED=1
+    return 0
+  fi
+  if flag_enabled "${REFINER_REQUIRE_STT}"; then
+    return 1
+  fi
+  EXTERNAL_NMSTT_WAITED=1
+  log "Warning: starting Refiner without speech-to-text; nmstt is unavailable at ${NMSTT_HEALTH_URL}"
+  return 0
 }
 
 start_refiner() {
