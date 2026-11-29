@@ -8,8 +8,13 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
+import random
+import re
+import time
 import uuid
+from email.utils import parsedate_to_datetime
 from typing import Any, Dict, List, Optional, Sequence
 
 import requests
@@ -101,6 +106,56 @@ def gail_request_timeout(timeout: Optional[int]) -> int:
 def gail_request_retries() -> int:
     """Gail owns provider fallback; avoid replaying a whole orchestration wave."""
     return max(0, _env_int("REFINER_GAIL_MAX_RETRIES", 0))
+
+
+def _env_seconds(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = float(str(raw).strip())
+    except ValueError:
+        return default
+    if not math.isfinite(value) or value < 0:
+        return default
+    return value
+
+
+def gail_backoff_retry_attempts() -> int:
+    """Extra attempts after Gail's fast adaptive-backoff 503 (0 disables the retry).
+
+    ``REFINER_GAIL_MAX_RETRIES`` stays at 0 in production because Gail owns
+    provider fallback and a replayed request can cost a full candidate budget.
+    Gail's adaptive-backoff 503 is different: Gail returns it before it
+    dispatches to any provider, so waiting and asking again is cheap.
+    """
+    return max(0, _env_int("REFINER_GAIL_BACKOFF_RETRY_ATTEMPTS", 4))
+
+
+def gail_backoff_retry_base_seconds() -> float:
+    """First wait after an adaptive-backoff 503; later waits double."""
+    return _env_seconds("REFINER_GAIL_BACKOFF_RETRY_BASE_SECONDS", 15.0)
+
+
+def gail_backoff_retry_max_delay_seconds() -> float:
+    """Ceiling for one exponential wait (a Gail Retry-After hint may exceed it)."""
+    return _env_seconds("REFINER_GAIL_BACKOFF_RETRY_MAX_DELAY_SECONDS", 60.0)
+
+
+def gail_backoff_retry_max_total_seconds() -> float:
+    """Total time one request may spend waiting between adaptive-backoff retries."""
+    return _env_seconds("REFINER_GAIL_BACKOFF_RETRY_MAX_TOTAL_SECONDS", 180.0)
+
+
+def gail_backoff_retry_max_response_seconds() -> float:
+    """Retry only a 503 that Gail returned within this many seconds.
+
+    Gail can spend up to its provider health-probe timeout (30 s in
+    production) ranking candidates before it answers, so the default leaves
+    room for that, while staying far below the 900 s candidate budget.  A
+    response slower than this is never replayed.
+    """
+    return _env_seconds("REFINER_GAIL_BACKOFF_RETRY_MAX_RESPONSE_SECONDS", 45.0)
 
 
 def gail_workflow_preserve_provider_hints() -> bool:
@@ -492,14 +547,54 @@ class GailProvider(LLMProvider):
         )
 
     def _post_json(self, path: str, payload: Dict[str, Any], *, timeout: Optional[int]) -> Dict[str, Any]:
-        response = _http_post(
-            f"{self.gail_base_url}{path}",
-            headers=_headers(self.gail_api_token, request_id=str(payload.get("request_id") or "")),
-            json_payload=payload,
-            timeout=timeout or gail_request_timeout(None),
-            max_retries=gail_request_retries(),
-        )
-        return _decode_json_response(response, provider="gail")
+        url = f"{self.gail_base_url}{path}"
+        headers = _headers(self.gail_api_token, request_id=str(payload.get("request_id") or ""))
+        request_timeout = timeout or gail_request_timeout(None)
+        retries_allowed = gail_backoff_retry_attempts()
+        retries_used = 0
+        waited_seconds = 0.0
+        while True:
+            started = _monotonic()
+            failure: Optional[LLMError] = None
+            try:
+                response = _http_post(
+                    url,
+                    headers=headers,
+                    json_payload=payload,
+                    timeout=request_timeout,
+                    max_retries=gail_request_retries(),
+                )
+            except LLMError as exc:
+                failure = exc
+                response = getattr(exc, "response", None)
+            elapsed_seconds = max(0.0, _monotonic() - started)
+            delay = None
+            if retries_used < retries_allowed:
+                delay = _gail_backoff_retry_delay(
+                    response,
+                    elapsed_seconds=elapsed_seconds,
+                    retry_index=retries_used,
+                    waited_seconds=waited_seconds,
+                )
+            if delay is None:
+                if failure is not None:
+                    raise failure
+                return _decode_json_response(response, provider="gail")
+            retries_used += 1
+            waited_seconds += delay
+            logger.warning(
+                "Gail answered %s in %.1fs: every suitable provider is in adaptive backoff; "
+                "retrying in %.1fs (retry %s/%s, request_id=%s, workflow=%s, role=%s).",
+                path,
+                elapsed_seconds,
+                delay,
+                retries_used,
+                retries_allowed,
+                payload.get("request_id"),
+                payload.get("workflow"),
+                payload.get("role"),
+            )
+            _backoff_sleep(delay)
 
     def _billing_metadata_for_provider(self, provider: Optional[str]) -> Optional[Dict[str, Any]]:
         normalized_provider = str(provider or "").strip().lower()
@@ -678,6 +773,123 @@ def _payload_indicates_quota(payload: Any) -> bool:
         or "status:429" in compact
         or 'status":429' in compact
     )
+
+
+# Indirections so tests can drive the retry loop without real time passing.
+_monotonic = time.monotonic
+_backoff_sleep = time.sleep
+
+_RETRY_AFTER_MESSAGE_RE = re.compile(
+    r"retry after (\d+(?:\.\d+)?)\s*(ms|milliseconds|s|secs?|seconds)\b",
+    re.IGNORECASE,
+)
+
+
+def _gail_adaptive_backoff_payload(response: Any) -> Optional[Dict[str, Any]]:
+    """Return Gail's error body when ``response`` is its adaptive-backoff 503.
+
+    Gail answers ``503 upstream_error`` with "all suitable providers are
+    currently in adaptive backoff" when it found no candidate it may dispatch
+    to, before it calls any provider.  Every other failure (timeouts, quota,
+    provider errors, other 503s) is left to the caller unchanged.
+    """
+    if response is None or getattr(response, "status_code", None) != 503:
+        return None
+    try:
+        payload = response.json()
+    except Exception:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if str(payload.get("error") or "").strip().lower() != "upstream_error":
+        return None
+    if "adaptive backoff" not in str(payload.get("message") or "").lower():
+        return None
+    if payload.get("quota") is True or payload.get("timeout") is True:
+        return None
+    return payload
+
+
+def _seconds_from_value(value: Any, *, scale: float = 1.0) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        seconds = float(value) * scale
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(seconds) or seconds < 0:
+        return None
+    return seconds
+
+
+def _gail_retry_after_hint(response: Any, payload: Dict[str, Any]) -> Optional[float]:
+    """Read a mitigation window from Retry-After or the error body, if Gail sent one."""
+    headers = getattr(response, "headers", None) or {}
+    try:
+        header = headers.get("Retry-After")
+    except Exception:
+        header = None
+    if header is not None and str(header).strip():
+        text = str(header).strip()
+        seconds = _seconds_from_value(text)
+        if seconds is None:
+            try:
+                seconds = max(0.0, parsedate_to_datetime(text).timestamp() - time.time())
+            except (TypeError, ValueError, IndexError, OverflowError):
+                seconds = None
+        if seconds is not None:
+            return seconds
+    for key, scale in (("retry_after_seconds", 1.0), ("retry_after_ms", 0.001), ("retry_after", 1.0)):
+        seconds = _seconds_from_value(payload.get(key), scale=scale)
+        if seconds is not None:
+            return seconds
+    match = _RETRY_AFTER_MESSAGE_RE.search(str(payload.get("message") or ""))
+    if match:
+        scale = 0.001 if match.group(2).lower() in ("ms", "milliseconds") else 1.0
+        return _seconds_from_value(match.group(1), scale=scale)
+    return None
+
+
+def _gail_backoff_retry_delay(
+    response: Any,
+    *,
+    elapsed_seconds: float,
+    retry_index: int,
+    waited_seconds: float,
+) -> Optional[float]:
+    """Seconds to wait before retrying Gail's fast adaptive-backoff 503, or ``None``.
+
+    The retry is bounded three ways: only a 503 returned within
+    ``REFINER_GAIL_BACKOFF_RETRY_MAX_RESPONSE_SECONDS`` qualifies (so a long
+    request is never replayed), the caller limits the number of retries, and
+    the waits together never exceed ``REFINER_GAIL_BACKOFF_RETRY_MAX_TOTAL_SECONDS``.
+    """
+    payload = _gail_adaptive_backoff_payload(response)
+    if payload is None:
+        return None
+    max_response_seconds = gail_backoff_retry_max_response_seconds()
+    if elapsed_seconds > max_response_seconds:
+        logger.warning(
+            "Not retrying Gail's adaptive-backoff 503: it took %.1fs, above the %.1fs fast-failure limit.",
+            elapsed_seconds,
+            max_response_seconds,
+        )
+        return None
+    remaining = gail_backoff_retry_max_total_seconds() - max(0.0, waited_seconds)
+    hint = _gail_retry_after_hint(response, payload)
+    if hint is not None:
+        # Retrying before Gail's own window ends would only fail again, so a
+        # hint that does not fit the remaining budget ends the retries.
+        delay = max(1.0, hint)
+        return delay if delay <= remaining else None
+    base = gail_backoff_retry_base_seconds()
+    delay = max(1.0, min(gail_backoff_retry_max_delay_seconds(), base * (2 ** max(0, retry_index))))
+    # Concurrent solver jobs hit the same backoff window; spread their retries.
+    delay += random.uniform(0.0, delay * 0.1)
+    delay = min(delay, remaining)
+    if delay < 1.0:
+        return None
+    return delay
 
 
 def _gail_response_usage(data: Dict[str, Any]) -> Optional[Dict[str, Optional[int]]]:

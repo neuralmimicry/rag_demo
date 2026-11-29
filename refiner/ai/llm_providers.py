@@ -1262,8 +1262,17 @@ def _http_post(
             else:
                 text = (last_resp.text[:200] if last_resp is not None else "")
                 if last_status == 429:
-                    raise LLMQuotaError(f"HTTP POST failed after {attempt+1} attempts, status 429: {text}")
-                raise LLMError(f"HTTP POST failed after {attempt+1} attempts, status {last_status}: {text}")
+                    error: LLMError = LLMQuotaError(
+                        f"HTTP POST failed after {attempt+1} attempts, status 429: {text}"
+                    )
+                else:
+                    error = LLMError(f"HTTP POST failed after {attempt+1} attempts, status {last_status}: {text}")
+                # Keep the final response on the error so a caller can apply a
+                # status-specific policy (for example, Gail's adaptive-backoff
+                # 503) without parsing the truncated message text.
+                error.status_code = last_status
+                error.response = last_resp
+                raise error
 
         # Compute sleep seconds from either Retry-After or exponential backoff
         ra = _retry_after_seconds(last_resp)
