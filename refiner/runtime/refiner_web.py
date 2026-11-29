@@ -83,7 +83,7 @@ from refiner.runtime.llm_access import (
     provider_base_url as _provider_base_url,
     user_can_use_shared_llm_credentials as _user_can_use_shared_llm_credentials,
 )
-from refiner.runtime.managed_ide import build_handoff_payload, submit_handoff
+from refiner.runtime.managed_ide import build_handoff_payload, managed_ide_accepts_repository, submit_handoff
 from refiner.workflows.delivery.github_actions import verify_repository_builds
 from refiner.solver_memory import SolverEpisode, SolverEpisodeStore
 from refiner.thought_inbox import (
@@ -7208,6 +7208,30 @@ class JobManager:
                 or "//" in branch
             ):
                 raise ValueError("Only a pushed Refiner or Conductor work branch can be handed off.")
+
+            # The managed IDE workspace is bound to configured repositories
+            # and answers 409 for any other.  Check before finalising so a
+            # handoff that cannot be accepted does not push partial work.
+            if not managed_ide_accepts_repository(
+                f"{owner}/{name}", os.getenv("REFINER_MANAGED_IDE_REPOSITORIES")
+            ):
+                result = {
+                    "status": "skipped",
+                    "error": (
+                        f"Managed IDE is not configured for {owner}/{name}; "
+                        "handoff skipped and no partial work was pushed."
+                    ),
+                    "jobId": job.job_id,
+                    "repository": f"{owner}/{name}",
+                    "sourceRef": branch,
+                    "attemptedAt": _now_iso(),
+                }
+                repo_info["managed_ide_handoff"] = result
+                job.repo_info = repo_info
+                job.update_stage("managed_ide_fallback", "skipped", message=result["error"])
+                job.append_log("Managed IDE fallback skipped: " + result["error"])
+                job.persist(force=True)
+                return result
 
             # Failed solver runs may still have useful partial work. The explicit
             # fallback setting permits committing it to the job branch, never main.

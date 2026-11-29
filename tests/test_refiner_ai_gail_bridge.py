@@ -737,3 +737,52 @@ def test_gail_provider_falls_back_to_upstream_usage(monkeypatch):
 
     assert len(events) == 1
     assert events[0]["usage"] == {"prompt": 4753, "completion": 1763, "total": 6516, "cached": 4}
+
+
+def _local_trace():
+    return {
+        "selected": {
+            "provider": "openai",
+            "model": "qwen3.5:9b",
+            "source": "ansible_llamacpp",
+            "specialties": ["code", "llamacpp", "local", "planning"],
+        }
+    }
+
+
+def test_gail_local_endpoint_usage_is_not_chargeable(monkeypatch):
+    # A self-hosted llama.cpp profile is reported as provider "openai"; without
+    # Gail's selected-candidate evidence it defaulted to chargeable/unknown and
+    # every solver job attempted a platform debit (recorded as a shortfall).
+    events = _usage_events_for(
+        monkeypatch,
+        {
+            "text": "{}",
+            "provider": "openai",
+            "model": "qwen3.5:9b",
+            "latency_ms": 5,
+            "usage": {"prompt": 5136, "completion": 221, "total": 5357},
+            "trace": _local_trace(),
+        },
+    )
+
+    assert len(events) == 1
+    assert events[0]["chargeable"] is False
+    assert events[0]["credential_source"] == "local"
+
+
+def test_gail_cloud_candidate_usage_keeps_default_billing(monkeypatch):
+    events = _usage_events_for(
+        monkeypatch,
+        {
+            "text": "{}",
+            "provider": "openai",
+            "model": "gpt-4o-mini",
+            "latency_ms": 5,
+            "usage": {"prompt": 10, "completion": 5, "total": 15},
+            "trace": {"selected": {"provider": "openai", "model": "gpt-4o-mini", "specialties": ["code"]}},
+        },
+    )
+
+    assert len(events) == 1
+    assert events[0]["chargeable"] is True

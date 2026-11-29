@@ -14722,6 +14722,14 @@ def run_project_solver(
         actions_log.append(
             "Completion blocked by: " + ", ".join(completion_blockers)
         )
+    # ``total_steps_applied`` counts this solver pass only (it bounds
+    # ``max_steps``).  An auto-resumed job restores earlier passes' applied
+    # steps, so report the cumulative figure separately; otherwise a job that
+    # applied many steps before a final failing pass reads as "0 applied".
+    steps_applied_total = max(
+        total_steps_applied,
+        sum(len(steps) for steps in applied_steps_by_source.values() if isinstance(steps, list)),
+    )
     completion_summary = {
         "status": "incomplete" if completion_blockers else "complete",
         "total_sources": len(source_paths),
@@ -14732,6 +14740,7 @@ def run_project_solver(
         "coverage_missing_sources": sorted(coverage_missing_sources),
         "max_steps_reached": max_steps_reached,
         "steps_applied": total_steps_applied,
+        "steps_applied_total": steps_applied_total,
         "max_steps": max_steps,
         "max_iterations": max_iterations,
         "needs_more_iterations": needs_more_iterations,
@@ -14756,7 +14765,7 @@ def run_project_solver(
         "Completion summary: "
         f"{len(completed_sources_final)}/{len(source_paths)} sources done; "
         f"{len(incomplete_sources)} incomplete; "
-        f"steps {total_steps_applied}/{max_steps}; "
+        f"steps {total_steps_applied}/{max_steps} this pass ({steps_applied_total} across resumes); "
         f"needs_more_iterations={needs_more_iterations}"
     )
 

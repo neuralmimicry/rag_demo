@@ -25,6 +25,7 @@ from refiner.llm_providers import (
     _http_get,
     _http_post,
     _log_token_usage,
+    _request_billing_context,
 )
 
 
@@ -313,11 +314,21 @@ class GailProvider(LLMProvider):
         selected_billing = self._billing_metadata_for_provider(response.provider)
         if selected_billing:
             self.billing_metadata = dict(selected_billing)
-        _log_token_usage(
-            response.provider or self.gail_source_provider,
-            response.model or self.gail_source_model or self.model,
-            _gail_response_usage(data),
-        )
+        usage_provider = response.provider or self.gail_source_provider
+        usage_model = response.model or self.gail_source_model or self.model
+        local_billing = _gail_selected_local_billing(data)
+        if local_billing:
+            # Gail served the request from a self-hosted endpoint, so no
+            # platform credential was consumed.  Without this, a local
+            # llama.cpp profile reported as provider "openai" falls back to
+            # chargeable/unknown and every solver job is debited.
+            with _request_billing_context(
+                metadata=local_billing,
+                billing_map={str(usage_provider or "").strip().lower(): local_billing},
+            ):
+                _log_token_usage(usage_provider, usage_model, _gail_response_usage(data))
+        else:
+            _log_token_usage(usage_provider, usage_model, _gail_response_usage(data))
         self.model = response.model or self.model
         return response
 
@@ -679,6 +690,21 @@ def _gail_response_usage(data: Dict[str, Any]) -> Optional[Dict[str, Optional[in
     if raw_usage and any(value is not None for value in raw_usage.values()):
         return raw_usage
     return usage
+
+
+def _gail_selected_local_billing(data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Return local billing metadata when Gail's selected candidate is self-hosted."""
+    trace = data.get("trace") if isinstance(data, dict) else None
+    selected = trace.get("selected") if isinstance(trace, dict) else None
+    if not isinstance(selected, dict):
+        return None
+    specialties = {
+        str(item).strip().lower() for item in selected.get("specialties") or [] if isinstance(item, str)
+    }
+    provider = str(selected.get("provider") or "").strip().lower()
+    if "local" in specialties or provider == "ollama":
+        return {"credential_source": "local", "chargeable": False}
+    return None
 
 
 def _optional_int(value: Any) -> Optional[int]:

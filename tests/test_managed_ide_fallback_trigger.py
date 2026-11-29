@@ -140,3 +140,39 @@ def test_incomplete_solver_is_resumed_before_managed_ide_handoff(monkeypatch, tm
     assert job.payload["solver_auto_resume_count"] == 1
     assert handoffs == []
     assert job.status == "running"
+
+
+def test_managed_ide_skips_repositories_the_workspace_cannot_accept(monkeypatch, tmp_path):
+    # agentd is bound to one repository (NMIDE_REFINER_REPOSITORY) and answers
+    # 409 for any other.  Refiner must not finalise and push partial work for
+    # a handoff that will be rejected.
+    monkeypatch.setenv("REFINER_MANAGED_IDE_REPOSITORIES", "neuralmimicry/swarmhpc")
+    _manager, job, finalise_calls, handoffs = _run_solver_job(
+        monkeypatch,
+        tmp_path,
+        workflow="project_solver",
+        exit_code=1,
+    )
+
+    assert job.status == "failed"
+    assert handoffs == []
+    assert finalise_calls == []
+    handoff = job.repo_info["managed_ide_handoff"]
+    assert handoff["status"] == "skipped"
+    assert "neuralmimicry/rag_demo" in handoff["error"]
+    stage = next(stage for stage in job.stages if stage.name == "managed_ide_fallback")
+    assert stage.status == "skipped"
+
+
+def test_managed_ide_allowlist_matches_case_insensitively(monkeypatch, tmp_path):
+    monkeypatch.setenv("REFINER_MANAGED_IDE_REPOSITORIES", " NeuralMimicry/RAG_demo ; neuralmimicry/swarmhpc ")
+    _manager, job, finalise_calls, handoffs = _run_solver_job(
+        monkeypatch,
+        tmp_path,
+        workflow="project_solver",
+        exit_code=1,
+    )
+
+    assert len(handoffs) == 1
+    assert finalise_calls == [False]
+    assert job.repo_info["managed_ide_handoff"]["status"] == "queued"

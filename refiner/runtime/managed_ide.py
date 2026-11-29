@@ -86,7 +86,11 @@ def submit_handoff(
             timeout=(5, 155),
         )
         if not 200 <= int(response.status_code) < 300:
-            return {"status": "blocked", "error": f"Managed IDE rejected the handoff (HTTP {int(response.status_code)})."}
+            message = f"Managed IDE rejected the handoff (HTTP {int(response.status_code)})."
+            detail = _response_error_detail(response)
+            if detail:
+                message = f"{message[:-1]}: {detail}"
+            return {"status": "blocked", "error": message}
         body = response.json()
         if not isinstance(body, dict) or body.get("status") not in {"queued", "preparing"}:
             return {"status": "blocked", "error": "Managed IDE returned an unrecognised handoff state."}
@@ -105,3 +109,37 @@ def submit_handoff(
         return {"status": "blocked", "error": "Managed IDE could not be reached; retry uses the same request key."}
     except (TypeError, ValueError, KeyError):
         return {"status": "blocked", "error": "Managed IDE returned an invalid handoff response."}
+
+
+def _response_error_detail(response: Any) -> str:
+    """Return agentd's bounded, single-line error text for a rejected handoff."""
+    try:
+        body = response.json()
+    except Exception:
+        return ""
+    if not isinstance(body, dict):
+        return ""
+    detail = body.get("error") or body.get("message")
+    if not isinstance(detail, str):
+        return ""
+    return " ".join(detail.split())[:300]
+
+
+def managed_ide_repositories(raw: Optional[str]) -> Optional[set]:
+    """Parse ``REFINER_MANAGED_IDE_REPOSITORIES``; ``None`` means unrestricted."""
+    entries = {
+        item.strip().lower()
+        for item in str(raw or "").replace(";", ",").split(",")
+        if item.strip()
+    }
+    return entries or None
+
+
+def managed_ide_accepts_repository(repository: str, raw_allowlist: Optional[str]) -> bool:
+    """Whether the configured managed IDE workspace can take this repository.
+
+    Each managed IDE workspace is bound to one repository
+    (``NMIDE_REFINER_REPOSITORY``) and answers HTTP 409 for any other.
+    """
+    allowed = managed_ide_repositories(raw_allowlist)
+    return allowed is None or str(repository or "").strip().lower() in allowed

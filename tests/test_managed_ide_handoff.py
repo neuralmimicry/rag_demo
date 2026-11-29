@@ -98,3 +98,64 @@ class ManagedIdeHandoffTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ManagedIdeRejectionDetailTests(unittest.TestCase):
+    def test_rejection_keeps_agentd_error_text(self):
+        class _Conflict:
+            status_code = 409
+
+            @staticmethod
+            def json():
+                return {"error": "This managed IDE workspace is not configured for the Refiner job repository."}
+
+        payload = build_handoff_payload(
+            job_id="a" * 32,
+            repository="neuralmimicry/swarmhpc",
+            source_ref="conductor/prometheus-coverage-node",
+            source_sha="b" * 40,
+            requirements="Restore coverage.",
+            completion_summary={},
+            completion_reason="incomplete",
+        )
+        result = submit_handoff(
+            payload,
+            enabled=True,
+            endpoint="http://agentd.example.test/internal/refiner/handoffs",
+            service_token="s" * 40,
+            post=lambda *_args, **_kwargs: _Conflict(),
+        )
+
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(
+            result["error"],
+            "Managed IDE rejected the handoff (HTTP 409): "
+            "This managed IDE workspace is not configured for the Refiner job repository.",
+        )
+
+    def test_rejection_without_json_body_keeps_status_only_message(self):
+        class _Unavailable:
+            status_code = 503
+
+            @staticmethod
+            def json():
+                raise ValueError("not json")
+
+        payload = build_handoff_payload(
+            job_id="a" * 32,
+            repository="neuralmimicry/rag_demo",
+            source_ref="refiner/fix",
+            source_sha="b" * 40,
+            requirements="Fix it.",
+            completion_summary={},
+            completion_reason="incomplete",
+        )
+        result = submit_handoff(
+            payload,
+            enabled=True,
+            endpoint="http://agentd.example.test/internal/refiner/handoffs",
+            service_token="s" * 40,
+            post=lambda *_args, **_kwargs: _Unavailable(),
+        )
+
+        self.assertEqual(result["error"], "Managed IDE rejected the handoff (HTTP 503).")
