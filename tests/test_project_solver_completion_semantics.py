@@ -250,8 +250,8 @@ def test_missing_pytest_target_is_informational_without_project_tests(monkeypatc
         stderr = ""
 
     monkeypatch.setattr(
-        project_solver.subprocess,
-        "run",
+        project_solver,
+        "run_bounded",
         lambda *_args, **_kwargs: CompletedProcess(),
     )
     failures = []

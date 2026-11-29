@@ -33,6 +33,7 @@ from refiner.project_solver import _find_workspace_venv, run_project_solver
 from refiner.language_detector import detect_languages
 from refiner.repo_context import RepoIndex
 from refiner.repo_context import DEFAULT_IGNORED_DIRS
+from refiner.workflows.solver.sandbox import build_command_env, run_bounded
 
 logger = logging.getLogger(__name__)
 
@@ -497,6 +498,25 @@ def _render_template(value: Any, context: Dict[str, Any]) -> Any:
     return value
 
 
+def _mcp_token_env_allowed(name: str) -> bool:
+    """May a pipeline config read the token named ``name`` from the env?
+
+    The delivery config comes from the user's repository.  Inside a Refiner
+    job (``REFINER_JOB_USER_SECRET_NAMES`` is set by the job runner) it may
+    only name the user's own secrets; otherwise a config could send a
+    platform credential such as the Gail token to a server of its choosing
+    (REFINER-G02).  Outside a job (local CLI use) any name is allowed.
+    """
+    listed = os.environ.get("REFINER_JOB_USER_SECRET_NAMES")
+    if listed is None:
+        return True
+    allowed = {item.strip() for item in listed.split(",") if item.strip()}
+    if name in allowed:
+        return True
+    logger.warning("MCP auth_token_env %s is not one of the job's own secrets; ignored", name)
+    return False
+
+
 def _resolve_mcp_servers(mcp_cfg: Dict[str, Any]) -> Dict[str, MCPServerConfig]:
     if not mcp_cfg:
         return {}
@@ -514,7 +534,7 @@ def _resolve_mcp_servers(mcp_cfg: Dict[str, Any]) -> Dict[str, MCPServerConfig]:
         auth_type = str(entry.get("auth_type") or "bearer").strip().lower()
         auth_token = entry.get("auth_token")
         auth_env = entry.get("auth_token_env")
-        if not auth_token and auth_env:
+        if not auth_token and auth_env and _mcp_token_env_allowed(str(auth_env)):
             auth_token = os.environ.get(str(auth_env))
         headers = entry.get("headers") if isinstance(entry.get("headers"), dict) else None
         timeout = int(entry.get("timeout") or mcp_cfg.get("timeout") or 20)
@@ -634,12 +654,13 @@ def _run_command(
     stage_note = f" stage={stage_name}" if stage_name else ""
     logger.info("Delivery command%s%s: %s", stage_note, attempt_note, command)
     try:
-        completed = subprocess.run(
+        # Stage commands come from the repository's pipeline config: run them
+        # with the caller's allowlisted env, a process-group timeout and
+        # resource limits (REFINER-G02).
+        completed = run_bounded(
             command,
-            cwd=workdir,
             shell=True,
-            capture_output=True,
-            text=True,
+            cwd=workdir,
             env=env,
             timeout=timeout_sec,
         )
@@ -1953,7 +1974,8 @@ def run_delivery_pipeline(
             security_failed = False
 
             if allow_run:
-                env = os.environ.copy()
+                # Allowlisted sandbox env, never the runner's (REFINER-G02).
+                env = build_command_env()
                 env.update(platform_selection.env)
                 env.update(stage.env)
                 env.update(

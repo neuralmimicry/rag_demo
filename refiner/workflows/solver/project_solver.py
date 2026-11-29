@@ -64,6 +64,13 @@ from refiner.workflows.solver.reliability import (
     select_planner_role,
     terminate_process_tree,
 )
+from refiner.workflows.solver.sandbox import (
+    build_command_env,
+    bounded_timeout,
+    coding_agent_env,
+    popen_bounded,
+    run_bounded,
+)
 from refiner.workflows.solver.starter_templates import build_starter_template_context
 
 logger = logging.getLogger(__name__)
@@ -4263,20 +4270,17 @@ def _prepare_node_entrypoint_dependencies(
         max(1, int(timeout)),
         max(1, _env_int("SOLVER_NODE_DEPENDENCY_TIMEOUT_SEC", 120)),
     )
-    run_env = os.environ.copy()
-    if command_env:
-        run_env.update({str(key): str(value) for key, value in command_env.items() if str(key)})
+    # Untrusted project command: allowlisted env, bounded time and resources
+    # (REFINER-G02).  ``--ignore-scripts`` above keeps lifecycle scripts off.
+    run_env = build_command_env(command_env)
     display = " ".join(shlex.quote(part) for part in install_command)
     actions_log.append(f"Installing missing Node dependencies for smoke check: {display}")
     try:
-        result = subprocess.run(
+        result = run_bounded(
             policy.argv,
             cwd=workdir,
-            shell=False,
-            capture_output=True,
-            text=True,
-            timeout=install_timeout,
             env=run_env,
+            timeout=install_timeout,
         )
     except Exception as exc:
         message = f"Node dependency preflight failed: {exc}"
@@ -4473,18 +4477,12 @@ def _execute_foreground_server_chain(
             )
         else:
             logger.info("Starting bounded foreground HTTP server smoke check: %s", server_policy.command)
-            server_proc = subprocess.Popen(
+            server_proc = popen_bounded(
                 server_policy.argv,
                 cwd=workdir,
-                shell=False,
-                start_new_session=(os.name == "posix"),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                env=(
-                    dict(os.environ, **{str(k): str(v) for k, v in command_env.items() if str(k)})
-                    if command_env
-                    else os.environ.copy()
-                ),
+                env=build_command_env(server_policy.env, extra=[command_env or {}]),
             )
             started_by_solver = True
             server_success = _wait_for_port(
@@ -4653,11 +4651,10 @@ def _execute_shell_command(
             f"{trust.level} score={trust.score:.2f} shape={trust.shape or '(unknown)'} "
             f"effective_risk={trust.effective_risk}. {trust.note}"
         )
-    run_env = os.environ.copy()
-    if policy.env:
-        run_env.update(policy.env)
-    if command_env:
-        run_env.update({str(key): str(value) for key, value in command_env.items() if str(key)})
+    # The command runs the project's own code (conftest.py, npm scripts), so
+    # it gets the allowlisted sandbox environment, never the runner's
+    # (REFINER-G02).  The step's own assignments are applied on top.
+    run_env = build_command_env(policy.env, extra=[command_env or {}])
 
     # A planner occasionally includes ``python -m http.server`` as a
     # verification action.  Running it with subprocess.run would block until
@@ -4696,11 +4693,9 @@ def _execute_shell_command(
                     "Starting bounded foreground HTTP server smoke check: %s",
                     command_display,
                 )
-                server_proc = subprocess.Popen(
+                server_proc = popen_bounded(
                     policy.argv,
                     cwd=workdir,
-                    shell=False,
-                    start_new_session=(os.name == "posix"),
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     env=run_env,
@@ -4776,14 +4771,11 @@ def _execute_shell_command(
 
     try:
         logger.info(f"Executing command: {command_display} (workdir={workdir})")
-        result = subprocess.run(
+        result = run_bounded(
             policy.argv,
             cwd=workdir,
-            shell=False,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
             env=run_env,
+            timeout=bounded_timeout(timeout),
         )
     except Exception as exc:
         if command_trust_store is not None:
@@ -9689,7 +9681,7 @@ def _query_opencode_plan(
         output_path=output_path,
     )
     actions_log.append(f"Querying OpenCode via command: {cmd}")
-    env = os.environ.copy()
+    env = coding_agent_env()
     _strip_direct_codingagent_auth(env)
     if llm_api_key and llm_provider:
         if llm_provider in ("openai", "gpt", "chatgpt"):
@@ -9810,7 +9802,7 @@ def _query_codex_cli_plan(
             ephemeral=ephemeral,
             reasoning_effort=_normalize_reasoning_effort(reasoning_effort),
         )
-        env = os.environ.copy()
+        env = coding_agent_env()
         _strip_direct_codingagent_auth(env)
         if "CODEX_API_KEY" not in env:
             if env.get("OPENAI_API_KEY"):
@@ -11331,15 +11323,11 @@ def _apply_step(
                                 }
                             )
                         return
-                    server_env = os.environ.copy()
-                    if server_policy.env:
-                        server_env.update(server_policy.env)
+                    server_env = build_command_env(server_policy.env)
                     try:
-                        server_proc = subprocess.Popen(
+                        server_proc = popen_bounded(
                             server_policy.argv,
                             cwd=abs_workdir,
-                            shell=False,
-                            start_new_session=(os.name == "posix"),
                             # The probe only needs readiness.  Discarding the
                             # stream avoids a pipe-buffer deadlock when a dev
                             # server is noisy during a long acceptance test.

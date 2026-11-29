@@ -83,6 +83,7 @@ from refiner.runtime.llm_access import (
     provider_base_url as _provider_base_url,
     user_can_use_shared_llm_credentials as _user_can_use_shared_llm_credentials,
 )
+from refiner.runtime.env import set_process_non_dumpable
 from refiner.runtime.managed_ide import build_handoff_payload, managed_ide_accepts_repository, submit_handoff
 from refiner.runtime.job_policy import (
     JobPathRoots,
@@ -7453,6 +7454,14 @@ class JobManager:
             )
             env["REFINER_EMIT_USAGE_EVENTS"] = "1"
             env["REFINER_EVENTS_FILE"] = job.events_path
+            # Per-job scratch space and the minimal environment for the
+            # commands the solver runs in the user's project (REFINER-G02).
+            job_home, job_tmp = _job_sandbox_dirs(job.job_id)
+            env["TMPDIR"] = job_tmp
+            env["REFINER_JOB_HOME"] = job_home
+            env["REFINER_JOB_TMPDIR"] = job_tmp
+            env["REFINER_JOB_PATH"] = _job_command_path()
+            env.setdefault("REFINER_PROCESS_NON_DUMPABLE", "1")
             if not _user_can_use_shared_llm_credentials(job.owner, role=owner_role):
                 env["REFINER_AI_INCLUDE_CONFIGURED_CANDIDATES"] = "0"
             policy_mode = (
@@ -9402,6 +9411,48 @@ def _user_settings(user: Optional[str]) -> Dict[str, Any]:
 
 def _settings_defaults_for_user(user: Optional[str]) -> Dict[str, Any]:
     return llm_defaults_from_settings(_user_settings(user))
+
+
+def _job_command_path() -> str:
+    """Minimal ``PATH`` for commands the solver runs in a user's project.
+
+    ``REFINER_JOB_PATH`` overrides it.  The default is Refiner's own
+    interpreter directory followed by the standard system directories that
+    exist on this host; per-user tool directories are never included.
+    """
+    configured = str(os.getenv("REFINER_JOB_PATH") or "").strip()
+    if configured:
+        return configured
+    candidates = [
+        os.path.dirname(os.path.abspath(sys.executable)),
+        "/usr/local/cargo/bin",
+        "/usr/local/sbin",
+        "/usr/local/bin",
+        "/usr/sbin",
+        "/usr/bin",
+        "/sbin",
+        "/bin",
+    ]
+    seen: List[str] = []
+    for entry in candidates:
+        if entry and entry not in seen and os.path.isdir(entry):
+            seen.append(entry)
+    return os.pathsep.join(seen) or os.defpath
+
+
+def _job_sandbox_dirs(job_id: str) -> Tuple[str, str]:
+    """Create the per-job ``HOME`` and ``TMPDIR`` for project commands.
+
+    They sit next to (never inside) the repository checkout under
+    ``WORKSPACE_ROOT/<job_id>``, so caches and dotfiles a command writes are
+    neither shared with other jobs nor committed or shown in the editor.
+    """
+    base = os.path.join(WORKSPACE_ROOT, job_id)
+    home = os.path.join(base, ".refiner-home")
+    tmp = os.path.join(base, ".refiner-tmp")
+    for path in (home, tmp):
+        ensure_dir_permissions(path, mode=0o700)
+    return home, tmp
 
 
 def _build_job_runtime_env(
@@ -19626,6 +19677,10 @@ def main() -> int:
     host = os.getenv("REFINER_HOST", "127.0.0.1")
     port = int(os.getenv("REFINER_PORT", "5001"))
     debug = os.getenv("REFINER_DEBUG", "0") in {"1", "true", "yes"}
+    # Job commands run as the same OS user; keep them out of this process's
+    # /proc entries (environment and memory hold the server's secrets).
+    if set_process_non_dumpable(default=True):
+        logger.info("Refiner server marked non-dumpable")
     app.run(host=host, port=port, debug=debug, threaded=True)
     return 0
 
