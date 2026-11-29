@@ -737,6 +737,7 @@ def _run_project_solver(
             missing_req_ids = summary.get("requirements_missing_ids") or []
             verification_failures = summary.get("unresolved_verification_failures") or []
             steps_applied = summary.get("steps_applied", 0)
+            steps_applied_total = summary.get("steps_applied_total", steps_applied)
             max_steps_summary = summary.get("max_steps", 0)
             max_iterations_summary = summary.get("max_iterations", 0)
             needs_more = summary.get("needs_more_iterations", False)
@@ -763,7 +764,7 @@ def _run_project_solver(
                 else:
                     print("  Verification failures: present (commands unavailable)")
             print(
-                f"  Steps: {steps_applied}/{max_steps_summary}; "
+                f"  Steps: {steps_applied}/{max_steps_summary} this pass ({steps_applied_total} across resumes); "
                 f"max_iterations={max_iterations_summary}; "
                 f"needs_more_iterations={needs_more}"
             )

@@ -1435,3 +1435,67 @@ def test_kotlin_verification_uses_project_build_tool(tmp_path):
         str(tmp_path), {"languages": ["kotlin"], "build_systems": ["maven"]}, max_steps=2
     )
     assert any(step["command"] == "mvn test" for step in steps)
+
+
+def test_resumed_failure_reports_steps_applied_across_passes(monkeypatch, tmp_path):
+    # An auto-resumed job whose last pass fails at the planner previously
+    # reported steps_applied=0 although earlier passes had applied steps.
+    project_root = tmp_path / "sample-project"
+    project_root.mkdir()
+    requirements_path = project_root / "requirements.md"
+    requirements_path.write_text("Build a small web application with a server.js entrypoint.\n", encoding="utf-8")
+    output_path = project_root / "project_solution.json"
+    source = str(requirements_path)
+    output_path.write_text(
+        json.dumps(
+            {
+                "run_config": {"project_root": str(project_root)},
+                "plans": [{"source_path": source, "iteration": 1, "done": False, "plan": []}],
+                "applied_steps_by_source": {
+                    source: [
+                        {"type": "write_file", "path": "server.js"},
+                        {"type": "write_file", "path": "test/server.test.js"},
+                        {"type": "write_file", "path": "README.md"},
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _FailingPlanner:
+        name = "test-planner"
+        model = "test-model"
+
+        def predict(self, *_args, **_kwargs):
+            raise LLMError("HTTP POST failed: Read timed out")
+
+        def cleanup(self):
+            return None
+
+    provider = _FailingPlanner()
+    monkeypatch.setattr(project_solver, "build_workflow_provider", lambda **_kwargs: provider)
+    monkeypatch.setattr(project_solver, "describe_provider", lambda _provider: {"name": "test-planner"})
+    monkeypatch.setattr(project_solver, "provider_log_summary", lambda _provider: "test-planner")
+    monkeypatch.setenv("SOLVER_TRY_OLLAMA_FIRST", "0")
+
+    exit_code = project_solver.run_project_solver(
+        str(project_root),
+        requirements_path=source,
+        output_path=str(output_path),
+        llm_provider="openai",
+        llm_model="test-model",
+        ollama_base_url=None,
+        llm_max_tokens=128,
+        llm_temperature=0.2,
+        llm_timeout=5,
+        llm_reasoning_effort=None,
+        llm_api_key=None,
+        max_steps=4,
+        max_iterations=3,
+    )
+
+    assert exit_code == 2
+    summary = json.loads(output_path.read_text(encoding="utf-8"))["completion_summary"]
+    assert summary["steps_applied"] == 0
+    assert summary["steps_applied_total"] == 3
