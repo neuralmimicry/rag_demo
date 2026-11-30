@@ -15,6 +15,7 @@ are split into `refiner_routes/*` where practical.
 import json
 import base64
 import hashlib
+import hmac
 import csv
 import io
 import logging
@@ -83,7 +84,41 @@ from refiner.runtime.llm_access import (
     provider_base_url as _provider_base_url,
     user_can_use_shared_llm_credentials as _user_can_use_shared_llm_credentials,
 )
+from refiner.runtime.env import set_process_non_dumpable
+from refiner.runtime.github_policy import (
+    PURPOSE_DIRECT,
+    PURPOSE_FORK,
+    PURPOSE_STARTER,
+    SOURCE_PLATFORM,
+    GitHubCredential,
+    GitHubPolicyConfig,
+    GitHubPolicyError,
+    check_push_branch,
+    own_job_branch,
+    platform_token as _github_platform_token,
+    push_mode as _github_push_mode,
+    select_github_credential,
+)
 from refiner.runtime.managed_ide import build_handoff_payload, managed_ide_accepts_repository, submit_handoff
+from refiner.runtime.job_policy import (
+    JobPathRoots,
+    JobPolicyError,
+    JobRuntimeRoots,
+    TRUST_ADMIN,
+    TRUST_SERVICE,
+    TRUST_USER,
+    is_privileged_trust,
+    job_trust as _verify_job_trust,
+    normalize_submitted_job_paths,
+    owner_workspace_root,
+    require_within as _require_within,
+    resolve_job_output_path,
+    sign_job_value,
+    split_paths_env,
+    stamp_job_trust,
+    strip_reserved_payload_keys,
+    validate_user_extra_args,
+)
 from refiner.workflows.delivery.github_actions import verify_repository_builds
 from refiner.solver_memory import SolverEpisode, SolverEpisodeStore
 from refiner.thought_inbox import (
@@ -646,6 +681,14 @@ REFUND_SCREENSHOT_MAX_BYTES = int(os.getenv("REFINER_REFUND_SCREENSHOT_MAX_BYTES
 REFUND_MAX_FILES = int(os.getenv("REFINER_REFUND_MAX_FILES", "6"))
 SITE_BASE = (os.getenv("NEURALMIMICRY_SITE_BASE") or "https://neuralmimicry.ai").rstrip("/")
 JOB_META_FILENAME = "job.json"
+# Absolute roots that admin and service-account jobs may name in addition to
+# the shared projects and workspace roots (REFINER-G01).  Ordinary users are
+# always confined to their own workspace root and their job's directories.
+JOB_EXTRA_ALLOWED_ROOTS = split_paths_env(os.getenv("REFINER_JOB_ALLOWED_ROOTS"))
+# Files in a job directory that hold server state.  The job editor must never
+# write them: the metadata file carries the signed trust stamp and the token
+# fields, and the events file feeds usage accounting.
+JOB_CONTROL_NAMES = frozenset({JOB_META_FILENAME, "job.log", "events.jsonl", ".git-askpass.sh", "refunds"})
 JOB_META_VERSION = 1
 ACTIVE_WINDOW_SEC = int(os.getenv("REFINER_ACTIVE_WINDOW_SEC", "120"))
 LEDGER_ROOT = os.path.join(JOB_ROOT, "ledger")
@@ -1109,6 +1152,13 @@ def _editor_allowed(job: "Job") -> bool:
 
 
 def _editor_root_candidates(job: "Job") -> List[Dict[str, Any]]:
+    """Editor roots for a job, re-validated on every call (REFINER-G01).
+
+    A root is offered only when it still resolves inside the directories the
+    job may use (:func:`_job_runtime_roots`).  A payload path that names
+    another tenant's data, or a workspace that has since been replaced by a
+    symlink, is silently dropped rather than exposed.
+    """
     roots: List[Dict[str, Any]] = []
     workflow = (job.payload.get("workflow") or job.workflow or "").strip().lower()
     job_dir = os.path.join(JOB_ROOT, job.job_id)
@@ -1116,15 +1166,46 @@ def _editor_root_candidates(job: "Job") -> List[Dict[str, Any]]:
     repo_workspace = ""
     if isinstance(job.repo_info, dict):
         repo_workspace = str(job.repo_info.get("workspace") or "").strip()
+    runtime_roots = _job_runtime_roots(job)
 
     if workflow in {"project_solver", "project"}:
-        if project_root and os.path.isdir(project_root):
-            roots.append({"id": "project", "label": "Project", "path": project_root})
-        if repo_workspace and os.path.isdir(repo_workspace) and repo_workspace != project_root:
-            roots.append({"id": "repo", "label": "Repo Workspace", "path": repo_workspace})
+        if project_root and os.path.isdir(project_root) and runtime_roots.allows(project_root):
+            roots.append({"id": "project", "label": "Project", "path": os.path.realpath(project_root)})
+        if (
+            repo_workspace
+            and os.path.isdir(repo_workspace)
+            and repo_workspace != project_root
+            and runtime_roots.allows(repo_workspace)
+        ):
+            roots.append({"id": "repo", "label": "Repo Workspace", "path": os.path.realpath(repo_workspace)})
     if workflow == "topic_research" and os.path.isdir(job_dir):
-        roots.append({"id": "job", "label": "Research Output", "path": job_dir})
+        roots.append(
+            {
+                "id": "job",
+                "label": "Research Output",
+                "path": os.path.realpath(job_dir),
+                # Server state lives next to the research output; the editor
+                # may show it but never change it.
+                "protected_names": sorted(JOB_CONTROL_NAMES),
+            }
+        )
     return roots
+
+
+def _editor_assert_writable(root_entry: Dict[str, Any], rel: str) -> None:
+    """Refuse editor writes to a root's protected server files."""
+    protected = set(root_entry.get("protected_names") or [])
+    if not protected or not rel:
+        return
+    first = rel.replace("\\", "/").split("/", 1)[0]
+    if first in protected:
+        raise ValueError("protected_path")
+    root_real = os.path.realpath(root_entry.get("path") or "")
+    target = os.path.realpath(os.path.join(root_real, rel))
+    for name in protected:
+        protected_path = os.path.join(root_real, name)
+        if target == protected_path or target.startswith(protected_path + os.sep):
+            raise ValueError("protected_path")
 
 
 def _is_under_root(path: str, root: str) -> bool:
@@ -6545,7 +6626,14 @@ class JobManager:
         except Exception as exc:
             logger.warning("background job rehydrate failed for %s: %s", JOB_ROOT, exc)
 
-    def submit_job(self, payload: Dict[str, Any], owner: str) -> Job:
+    def submit_job(self, payload: Dict[str, Any], owner: str, trust: str = TRUST_USER) -> Job:
+        """Queue a job whose payload already passed the submission policy.
+
+        ``trust`` is the submitter's trust level from
+        :func:`_job_submitter_trust`.  It is stamped onto the payload with an
+        HMAC so the worker, the editor and the GitHub credential rules can
+        rely on it later without a request context.
+        """
         job_id = uuid.uuid4().hex
         job_dir = os.path.join(JOB_ROOT, job_id)
         ensure_dir_permissions(job_dir, mode=0o700)
@@ -6563,6 +6651,9 @@ class JobManager:
                         payload["project_name"] = project_name
                     if not payload.get("team_id"):
                         payload["team_id"] = project.get("team_id")
+        if isinstance(payload, dict):
+            strip_reserved_payload_keys(payload)
+            stamp_job_trust(payload, job_id=job_id, owner=owner, trust=trust, secret=app.secret_key)
         job = Job(job_id=job_id, payload=payload, owner=owner, log_path=log_path, events_path=events_path)
         job.output_paths = self._resolve_output_paths(job)
         job.meta_path = os.path.join(job_dir, JOB_META_FILENAME)
@@ -7043,8 +7134,8 @@ class JobManager:
         if req_text:
             req_count = _count_req_lines(req_text)
         if req_count <= 0:
-            req_path = payload.get("requirements_path")
-            if isinstance(req_path, str) and req_path:
+            req_path = _job_payload_path(job, "requirements_path")
+            if req_path:
                 req_count = _count_req_lines(_read_file_limited(req_path, 250_000))
         if payload.get("include_global_requirements"):
             req_count += _global_requirements_count()
@@ -7246,7 +7337,7 @@ class JobManager:
             repo_info["repo_url"] = f"https://github.com/{owner}/{name}"
 
             requirements = str(job.payload.get("requirements_text") or "")
-            requirements_path = str(job.payload.get("requirements_path") or "")
+            requirements_path = _job_payload_path(job, "requirements_path") or ""
             if not requirements and requirements_path and os.path.isfile(requirements_path):
                 requirements = _read_file_limited(requirements_path, 10_000)
             payload = build_handoff_payload(
@@ -7305,6 +7396,7 @@ class JobManager:
         job.metrics["queue_wait_sec"] = self._compute_wait_seconds(job)
         job.set_progress(5)
         try:
+            self._enforce_job_path_policy(job)
             self._prepare_repo(job)
             self._guardrail_check(job)
         except Exception as exc:
@@ -7378,6 +7470,14 @@ class JobManager:
             )
             env["REFINER_EMIT_USAGE_EVENTS"] = "1"
             env["REFINER_EVENTS_FILE"] = job.events_path
+            # Per-job scratch space and the minimal environment for the
+            # commands the solver runs in the user's project (REFINER-G02).
+            job_home, job_tmp = _job_sandbox_dirs(job.job_id)
+            env["TMPDIR"] = job_tmp
+            env["REFINER_JOB_HOME"] = job_home
+            env["REFINER_JOB_TMPDIR"] = job_tmp
+            env["REFINER_JOB_PATH"] = _job_command_path()
+            env.setdefault("REFINER_PROCESS_NON_DUMPABLE", "1")
             if not _user_can_use_shared_llm_credentials(job.owner, role=owner_role):
                 env["REFINER_AI_INCLUDE_CONFIGURED_CANDIDATES"] = "0"
             policy_mode = (
@@ -7754,7 +7854,10 @@ class JobManager:
             if payload.get("project_iterations"):
                 command += ["--project-iterations", str(payload.get("project_iterations"))]
             if payload.get("project_output_dir"):
-                command += ["--project-output-dir", str(payload.get("project_output_dir"))]
+                command += [
+                    "--project-output-dir",
+                    self._require_job_path(job, str(payload.get("project_output_dir")), "project_output_dir"),
+                ]
             if payload.get("codingagent"):
                 command += ["--codingagent", payload.get("codingagent")]
             if payload.get("codingagent_fallback"):
@@ -7773,9 +7876,15 @@ class JobManager:
             if payload.get("max_iterations"):
                 command += ["--max-iterations", str(payload.get("max_iterations"))]
             for ctx in payload.get("context_sources", []) or []:
+                if not isinstance(ctx, str) or not ctx.strip():
+                    continue
+                ctx = ctx.strip()
+                if not re.match(r"^https?://", ctx, re.IGNORECASE):
+                    ctx = self._require_job_path(job, ctx, "context_sources")
                 command += ["--context", ctx]
-            if payload.get("references_output"):
-                command += ["--references-output", payload.get("references_output")]
+            references_output = self._job_output_override(job, "references_output")
+            if references_output:
+                command += ["--references-output", references_output]
         elif workflow == "jira_analysis":
             command.append("--analyze-jira")
             if payload.get("projects"):
@@ -7813,7 +7922,10 @@ class JobManager:
             project_root = self._resolve_project_root(job)
             command += ["--project", project_root]
             if payload.get("delivery_config"):
-                command += ["--delivery-config", payload.get("delivery_config")]
+                delivery_config = str(payload.get("delivery_config")).strip()
+                if delivery_config != "default":
+                    delivery_config = self._require_job_path(job, delivery_config, "delivery_config")
+                command += ["--delivery-config", delivery_config]
             if payload.get("delivery_run"):
                 command.append("--delivery-run")
             if payload.get("delivery_allow_unfinished"):
@@ -7821,7 +7933,10 @@ class JobManager:
             if payload.get("delivery_enable_interim"):
                 command.append("--delivery-enable-interim")
             if payload.get("delivery_project_solution"):
-                command += ["--delivery-project-solution", payload.get("delivery_project_solution")]
+                command += [
+                    "--delivery-project-solution",
+                    self._require_job_path(job, str(payload.get("delivery_project_solution")), "delivery_project_solution"),
+                ]
             if job.output_paths.get("primary"):
                 command += ["--output", job.output_paths["primary"]]
         elif workflow == "jira_stats":
@@ -7834,38 +7949,115 @@ class JobManager:
 
         extra_args = payload.get("extra_args")
         if isinstance(extra_args, str) and extra_args.strip():
+            # Ordinary users may only pass flags that take no path, URL or
+            # credential; admins and service accounts are trusted operators.
+            if not is_privileged_trust(_job_trust(job)):
+                try:
+                    extra_args = validate_user_extra_args(extra_args)
+                except JobPolicyError as exc:
+                    raise ValueError(f"Job arguments refused ({exc.field}): {exc.message}") from None
             command += shlex.split(extra_args)
         return command
+
+    def _job_output_override(self, job: Job, *keys: str) -> Optional[str]:
+        """Resolve the first output override in ``keys`` inside the job's roots.
+
+        Relative overrides land in the job directory; absolute ones (accepted
+        only from privileged submitters) must still be inside an allowed
+        root.  A disallowed override is logged and ignored so the job writes
+        to its default location instead (REFINER-G01).
+        """
+        job_dir = os.path.join(JOB_ROOT, job.job_id)
+        for key in keys:
+            value = job.payload.get(key)
+            if not isinstance(value, str) or not value.strip():
+                continue
+            try:
+                return resolve_job_output_path(
+                    value,
+                    field_name=key,
+                    job_dir=job_dir,
+                    runtime_roots=_job_runtime_roots(job),
+                )
+            except JobPolicyError as exc:
+                logger.warning("ignoring job %s output override: %s", job.job_id, exc)
+                try:
+                    job.append_log(f"Ignored output override {key}: {exc.message}")
+                except Exception:
+                    pass
+        return None
 
     def _resolve_output_paths(self, job: Job) -> Dict[str, str]:
         job_dir = os.path.join(JOB_ROOT, job.job_id)
         workflow = job.payload.get("workflow") or "project_solver"
-        override = job.payload.get("output_path") or job.payload.get("output")
+        override = self._job_output_override(job, "output_path", "output")
         if override:
             return {"primary": override}
         if workflow in {"project_solver", "project"}:
             return {"primary": os.path.join(job_dir, "project_solution.json")}
         if workflow == "topic_research":
-            return {"primary": job.payload.get("topic_output") or os.path.join(job_dir, "researched_document.md")}
+            return {"primary": self._job_output_override(job, "topic_output") or os.path.join(job_dir, "researched_document.md")}
         if workflow == "jira_analysis":
-            return {"primary": job.payload.get("jira_output") or os.path.join(job_dir, "jira_report.html")}
+            return {"primary": self._job_output_override(job, "jira_output") or os.path.join(job_dir, "jira_report.html")}
         if workflow == "confluence_analysis":
-            return {"primary": job.payload.get("confluence_output") or os.path.join(job_dir, "confluence_report.html")}
+            return {"primary": self._job_output_override(job, "confluence_output") or os.path.join(job_dir, "confluence_report.html")}
         if workflow == "delivery_pipeline":
-            return {"primary": job.payload.get("pipeline_output") or os.path.join(job_dir, "pipeline_report.json")}
+            return {"primary": self._job_output_override(job, "pipeline_output") or os.path.join(job_dir, "pipeline_report.json")}
         return {}
+
+    def _require_job_path(self, job: Job, path: Optional[str], field_name: str) -> str:
+        """Re-check a payload path at run time; raise ValueError when refused.
+
+        Submission already confined the path, but the filesystem may have
+        changed since (for example a symlink written by an earlier job), and
+        jobs persisted before the policy existed were never checked.
+        """
+        try:
+            return _job_runtime_roots(job).require(path, field_name)
+        except JobPolicyError as exc:
+            raise ValueError(f"Job path refused ({exc.field}): {exc.message}") from None
+
+    def _enforce_job_path_policy(self, job: Job) -> None:
+        """Refuse to run a job whose payload names a path it may not use."""
+        payload = job.payload if isinstance(job.payload, dict) else {}
+        for key in (
+            "project_root",
+            "delivery_project_root",
+            "requirements_path",
+            "delivery_config",
+            "delivery_project_solution",
+            "project_output_dir",
+        ):
+            value = payload.get(key)
+            if not isinstance(value, str) or not value.strip():
+                continue
+            if key == "delivery_config" and value.strip() == "default":
+                continue
+            self._require_job_path(job, value.strip(), key)
+        for item in payload.get("context_sources") or []:
+            if isinstance(item, str) and item.strip() and not re.match(r"^https?://", item.strip(), re.I):
+                self._require_job_path(job, item.strip(), "context_sources")
+        if not is_privileged_trust(_job_trust(job)) and payload.get("extra_args"):
+            try:
+                payload["extra_args"] = validate_user_extra_args(payload.get("extra_args"))
+            except JobPolicyError as exc:
+                raise ValueError(f"Job arguments refused ({exc.field}): {exc.message}") from None
 
     def _resolve_project_root(self, job: Job) -> str:
         project_root = job.payload.get("project_root") or job.payload.get("delivery_project_root")
         project_name = job.payload.get("project_name")
         create_project = bool(job.payload.get("create_project"))
         if project_root:
+            project_root = self._require_job_path(job, project_root, "project_root")
             if create_project and not os.path.exists(project_root):
                 os.makedirs(project_root, exist_ok=True)
             return project_root
         if project_name:
+            # New local projects live under the owner's own workspace root so
+            # that a later job by the same owner can name them with a
+            # relative path, and no other owner can.
             slug = _slugify(project_name)
-            project_root = os.path.join(PROJECTS_ROOT, f"{slug}-{job.job_id[:8]}")
+            project_root = os.path.join(_owner_workspace_root(job.owner), f"{slug}-{job.job_id[:8]}")
             os.makedirs(project_root, exist_ok=True)
             return project_root
         raise ValueError("Project root or project name is required for this workflow")
@@ -7883,23 +8075,58 @@ class JobManager:
         owner, repo = self._parse_repo_input(repo_input)
         if not owner or not repo:
             raise ValueError("Invalid GitHub repo input. Use owner/repo or full URL.")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", owner) or not re.fullmatch(r"[A-Za-z0-9_.-]+", repo):
+            raise ValueError("Invalid GitHub repo input. Use owner/repo or full URL.")
         fork_org = (payload.get("fork_org") or DEFAULT_FORK_ORG).strip()
-        token = self._get_github_token(job)
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", fork_org):
+            raise ValueError("Invalid fork organisation.")
         skip_fork = bool(payload.get("skip_fork")) or owner == fork_org
+        privileged = is_privileged_trust(_job_trust(job))
+        config = self._github_policy_config()
+        branch_name = (payload.get("work_branch") or own_job_branch(job.job_id)).strip()
         fork_repo = None
         fork = None
+        # The deployment token never follows a user-supplied repository on
+        # its own; see refiner/runtime/github_policy.py (REFINER-G03).
+        if skip_fork:
+            credential = self._select_github_credential(job, purpose=PURPOSE_DIRECT, repos=[f"{owner}/{repo}"])
+        else:
+            fork_repo = self._build_fork_repo_name(repo, job.owner or "user", job.project_name or repo)
+            credential = self._select_github_credential(
+                job,
+                purpose=PURPOSE_FORK,
+                repos=[f"{owner}/{repo}", f"{fork_org}/{fork_repo}"],
+            )
+        token = credential.token
+        if not token and credential.reason and (_github_platform_token() or not skip_fork):
+            raise ValueError(f"GitHub token unavailable: {credential.reason}.")
+        repo_default_branch: Optional[str] = None
         if skip_fork:
             job.append_log(f"Using existing repo without fork: {owner}/{repo}")
             default_branch = payload.get("repo_branch") or "main"
             fork_org = owner
             fork_repo = repo
+            repo_default_branch = str(self._github_repo_metadata(owner, repo, token).get("default_branch") or "") or None
+            if not repo_default_branch and not payload.get("repo_branch"):
+                repo_default_branch = default_branch
         else:
-            if not token:
-                raise ValueError("Missing GitHub token. Add GITHUB_TOKEN in Credentials Vault or per-job secrets.")
-            fork_repo = self._build_fork_repo_name(repo, job.owner or "user", job.project_name or repo)
             job.append_log(f"Preparing GitHub workspace for {owner}/{repo} -> {fork_org}/{fork_repo}")
             fork = self._ensure_fork(owner, repo, fork_org, fork_repo, token, job)
             default_branch = fork.get("default_branch") or payload.get("repo_branch") or "main"
+            repo_default_branch = str(fork.get("default_branch") or "") or None
+        fork_name_for_check = fork.get("name") if fork else fork_repo
+        remote_protected = self._github_branch_protected(fork_org, str(fork_name_for_check or ""), branch_name, token)
+        try:
+            branch_name = check_push_branch(
+                branch_name,
+                privileged=privileged,
+                credential_source=credential.source,
+                default_branch=repo_default_branch,
+                config=config,
+                remote_protected=remote_protected,
+            )
+        except GitHubPolicyError as exc:
+            raise ValueError(f"Work branch refused: {exc}") from None
         workspace = os.path.join(WORKSPACE_ROOT, job.job_id, repo)
         if os.path.exists(workspace):
             try:
@@ -7911,7 +8138,6 @@ class JobManager:
         fork_name = fork.get("name") if fork else fork_repo
         clone_url = f"https://github.com/{fork_org}/{fork_name}.git"
         self._git_clone(clone_url, workspace, default_branch, token, job)
-        branch_name = (payload.get("work_branch") or f"refiner/{job.job_id[:8]}").strip()
         self._git_checkout(workspace, branch_name, job)
 
         rollback_commit = str(payload.get("rollback_commit") or "").strip()
@@ -7919,14 +8145,24 @@ class JobManager:
             self._assert_rollback_head(workspace, job)
             self._git_revert_commit(workspace, rollback_commit, job)
 
+        # Both paths are relative to the clone and must stay inside it, even
+        # through symlinks committed to the repository (REFINER-G01).
         project_subdir = (payload.get("repo_subdir") or "").strip()
         project_root = os.path.join(workspace, project_subdir) if project_subdir else workspace
+        try:
+            project_root = _require_within(project_root, workspace, "repo_subdir")
+        except JobPolicyError as exc:
+            raise ValueError(f"Job path refused (repo_subdir): {exc.message}") from None
         if not os.path.isdir(project_root):
             raise ValueError(f"Project subdir does not exist: {project_subdir or '.'}")
 
         requirements_rel = (payload.get("requirements_relpath") or "").strip()
         if requirements_rel:
             req_path = os.path.join(workspace, requirements_rel)
+            try:
+                req_path = _require_within(req_path, workspace, "requirements_relpath")
+            except JobPolicyError as exc:
+                raise ValueError(f"Job path refused (requirements_relpath): {exc.message}") from None
             if not os.path.exists(req_path):
                 raise ValueError(f"Requirements path not found: {requirements_rel}")
             payload["requirements_path"] = req_path
@@ -7947,6 +8183,9 @@ class JobManager:
             "workspace": workspace,
             "clone_url": clone_url,
             "skip_fork": skip_fork,
+            "default_branch": repo_default_branch,
+            "remote_branch_protected": bool(remote_protected),
+            "credential_source": credential.source,
         }
         if not job.project_name:
             job.project_name = repo
@@ -7960,6 +8199,8 @@ class JobManager:
                 raise ValueError(f"Guardrail blocked requirements: {reason}")
             return
         req_path = (payload.get("requirements_path") or "").strip()
+        if req_path:
+            req_path = self._require_job_path(job, req_path, "requirements_path")
         if req_path and os.path.exists(req_path):
             content = _read_file_limited(req_path, REQUIREMENTS_MAX_BYTES)
             reason = _guardrail_scan(content)
@@ -7981,8 +8222,13 @@ class JobManager:
         if not project_name:
             raise ValueError("Project name is required to create a starter repo.")
 
+        if requirements_path:
+            # Never copy an arbitrary server file into a workspace the user
+            # can read back through the editor (REFINER-G01).
+            requirements_path = self._require_job_path(job, requirements_path, "requirements_path")
+
         if bool(payload.get("local_project")) or str(payload.get("source") or "").strip().lower() == "playground":
-            project_root = os.path.join(PROJECTS_ROOT, f"{_slugify(project_name)}-{job.job_id[:8]}")
+            project_root = os.path.join(_owner_workspace_root(job.owner), f"{_slugify(project_name)}-{job.job_id[:8]}")
             if os.path.exists(project_root):
                 try:
                     shutil.rmtree(project_root)
@@ -7990,7 +8236,10 @@ class JobManager:
                     pass
             os.makedirs(project_root, exist_ok=True)
             requirements_rel = (payload.get("requirements_relpath") or "requirements.md").strip()
-            req_path = os.path.join(project_root, requirements_rel)
+            try:
+                req_path = _require_within(os.path.join(project_root, requirements_rel), project_root, "requirements_relpath")
+            except JobPolicyError as exc:
+                raise ValueError(f"Job path refused (requirements_relpath): {exc.message}") from None
             os.makedirs(os.path.dirname(req_path), exist_ok=True)
             if requirements_text:
                 with open(req_path, "w", encoding="utf-8") as handle:
@@ -8007,14 +8256,47 @@ class JobManager:
             return True
 
         fork_org = (payload.get("fork_org") or DEFAULT_FORK_ORG).strip()
-        token = self._get_github_token(job)
-        if not token:
-            raise ValueError("Missing GitHub token. Add GITHUB_TOKEN in Credentials Vault or per-job secrets.")
-
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", fork_org):
+            raise ValueError("Invalid fork organisation.")
         repo_name = self._build_fork_repo_name(_slugify(project_name), job.owner or "user", project_name)
-        job.append_log(f"Creating starter repo {fork_org}/{repo_name}")
-        repo_data = self._ensure_repo_exists(fork_org, repo_name, token, job, payload)
+        full_name = f"{fork_org}/{repo_name}"
+        # A restarted job may reuse the repository it created earlier; any
+        # other existing repository is off limits to the deployment token
+        # (REFINER-G03).
+        created_by_this_job = self._starter_repo_created_by_job(job, full_name)
+        credential = self._select_github_credential(
+            job,
+            purpose=PURPOSE_STARTER,
+            repos=[full_name],
+            creates_new_repo=True,
+        )
+        token = credential.token
+        if not token:
+            raise ValueError(f"Missing GitHub token: {credential.reason or 'add GITHUB_TOKEN in Credentials Vault or per-job secrets'}.")
+        branch_name = (payload.get("work_branch") or own_job_branch(job.job_id)).strip()
+        try:
+            branch_name = check_push_branch(
+                branch_name,
+                privileged=is_privileged_trust(_job_trust(job)),
+                credential_source=credential.source,
+                default_branch="main",
+                config=self._github_policy_config(),
+            )
+        except GitHubPolicyError as exc:
+            raise ValueError(f"Work branch refused: {exc}") from None
+
+        job.append_log(f"Creating starter repo {full_name}")
+        repo_data = self._ensure_repo_exists(
+            fork_org,
+            repo_name,
+            token,
+            job,
+            payload,
+            allow_existing=(credential.source != SOURCE_PLATFORM or created_by_this_job),
+        )
         default_branch = repo_data.get("default_branch") or "main"
+        if branch_name == default_branch:
+            raise ValueError(f"Work branch refused: {branch_name!r} is the repository's default branch")
         workspace = os.path.join(WORKSPACE_ROOT, job.job_id, repo_name)
         if os.path.exists(workspace):
             try:
@@ -8025,11 +8307,13 @@ class JobManager:
 
         clone_url = f"https://github.com/{fork_org}/{repo_name}.git"
         self._git_clone(clone_url, workspace, default_branch, token, job)
-        branch_name = (payload.get("work_branch") or f"refiner/{job.job_id[:8]}").strip()
         self._git_checkout(workspace, branch_name, job)
 
         requirements_rel = (payload.get("requirements_relpath") or "requirements.md").strip()
-        req_path = os.path.join(workspace, requirements_rel)
+        try:
+            req_path = _require_within(os.path.join(workspace, requirements_rel), workspace, "requirements_relpath")
+        except JobPolicyError as exc:
+            raise ValueError(f"Job path refused (requirements_relpath): {exc.message}") from None
         os.makedirs(os.path.dirname(req_path), exist_ok=True)
         if requirements_text:
             with open(req_path, "w", encoding="utf-8") as handle:
@@ -8050,6 +8334,9 @@ class JobManager:
             "branch": branch_name,
             "workspace": workspace,
             "clone_url": clone_url,
+            "default_branch": default_branch,
+            "credential_source": credential.source,
+            "starter_sig": _job_value_signature(job, "starter-repo", full_name),
         }
         if not job.project_name:
             job.project_name = project_name
@@ -8113,35 +8400,143 @@ class JobManager:
             job.append_log(f"Repo ready: {repo_url} (branch: {branch})")
             job.repo_info["repo_url"] = repo_url
 
-    def _get_github_token(self, job: Job) -> Optional[str]:
-        job_secrets = job.payload.get("job_secrets") or []
+    @staticmethod
+    def _github_policy_config() -> GitHubPolicyConfig:
+        return GitHubPolicyConfig.from_env(starter_org=DEFAULT_FORK_ORG)
+
+    @staticmethod
+    def _github_user_tokens(job: Job) -> Tuple[Optional[str], Optional[str]]:
+        """The job's own token and the owner's vault token, if any."""
+        payload = getattr(job, "payload", None)
+        payload = payload if isinstance(payload, dict) else {}
+        job_secrets = payload.get("job_secrets") or []
         candidates = ["GITHUB_TOKEN", "GH_TOKEN", "GITHUB_PAT"]
+        job_token: Optional[str] = None
         if isinstance(job_secrets, list):
             for entry in job_secrets:
                 if not isinstance(entry, dict):
                     continue
                 name = (entry.get("name") or "").strip()
                 if name in candidates:
-                    return (entry.get("value") or "").strip()
+                    job_token = (entry.get("value") or "").strip() or None
+                    break
         elif isinstance(job_secrets, dict):
             for key in candidates:
                 if key in job_secrets:
-                    return str(job_secrets.get(key) or "").strip()
-        if job.owner:
+                    job_token = str(job_secrets.get(key) or "").strip() or None
+                    break
+        owner_token: Optional[str] = None
+        if getattr(job, "owner", None):
             env = _get_secret_store(job.owner).get_env()
             for key in candidates:
                 if env.get(key):
-                    return env.get(key)
-        # The deployment may provide the same credential as a container
-        # environment variable.  This is the normal path for service-owned
-        # jobs, where no per-job secret is submitted.  Keep this fallback
-        # after scoped job and owner credentials so an explicit credential
-        # always wins.
-        for key in candidates:
-            value = os.getenv(key, "").strip()
-            if value:
-                return value
-        return None
+                    owner_token = str(env.get(key)).strip() or None
+                    break
+        return job_token, owner_token
+
+    def _select_github_credential(
+        self,
+        job: Job,
+        *,
+        purpose: str,
+        repos: List[str],
+        creates_new_repo: bool = False,
+    ) -> GitHubCredential:
+        """Apply the GitHub credential policy (REFINER-G03) to one operation."""
+        job_token, owner_token = self._github_user_tokens(job)
+        credential = select_github_credential(
+            job_token=job_token,
+            owner_token=owner_token,
+            platform=_github_platform_token(),
+            privileged=is_privileged_trust(_job_trust(job)),
+            purpose=purpose,
+            repos=repos,
+            config=self._github_policy_config(),
+            creates_new_repo=creates_new_repo,
+        )
+        if credential.reason and not credential.token:
+            try:
+                job.append_log(f"GitHub credential refused: {credential.reason}")
+            except Exception:
+                pass
+        return credential
+
+    @staticmethod
+    def _starter_repo_created_by_job(job: Job, full_name: str) -> bool:
+        info = getattr(job, "repo_info", None)
+        info = info if isinstance(info, dict) else {}
+        if info.get("source") != "starter":
+            return False
+        recorded = f"{info.get('fork_org') or info.get('owner')}/{info.get('fork_repo') or info.get('repo')}"
+        if recorded.lower() != full_name.lower():
+            return False
+        signature = str(info.get("starter_sig") or "")
+        return bool(signature) and hmac.compare_digest(signature, _job_value_signature(job, "starter-repo", full_name))
+
+    def _get_github_token(self, job: Job) -> Optional[str]:
+        """Token for the job's prepared repository, per the GitHub policy.
+
+        Uses ``job.repo_info`` (written by ``_prepare_repo`` or the starter
+        flow) to work out which repositories the push touches.  Returns None
+        when policy refuses every available credential.
+        """
+        info = getattr(job, "repo_info", None)
+        info = info if isinstance(info, dict) else {}
+        source_repo = f"{info.get('owner') or ''}/{info.get('repo') or ''}"
+        target_repo = f"{info.get('fork_org') or info.get('owner') or ''}/{info.get('fork_repo') or info.get('repo') or ''}"
+        repos = [name for name in dict.fromkeys([source_repo, target_repo]) if name.strip("/") and "/" in name.strip("/")]
+        if info.get("source") == "starter":
+            purpose = PURPOSE_STARTER
+            creates_new_repo = self._starter_repo_created_by_job(job, target_repo)
+        else:
+            purpose = PURPOSE_DIRECT if info.get("skip_fork") else PURPOSE_FORK
+            creates_new_repo = False
+        return self._select_github_credential(
+            job,
+            purpose=purpose,
+            repos=repos,
+            creates_new_repo=creates_new_repo,
+        ).token
+
+    @staticmethod
+    def _github_repo_metadata(owner: str, repo: str, token: Optional[str]) -> Dict[str, Any]:
+        """Best-effort ``GET /repos/{owner}/{repo}``; ``{}`` on any failure."""
+        if not owner or not repo:
+            return {}
+        headers = {"Accept": "application/vnd.github+json"}
+        if token:
+            headers["Authorization"] = f"token {token}"
+        try:
+            resp = _http_request_with_retry(
+                "GET", f"https://api.github.com/repos/{owner}/{repo}", headers=headers, timeout=20, retries=1
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                return data if isinstance(data, dict) else {}
+        except Exception as exc:
+            logger.info("GitHub repository metadata lookup failed for %s/%s: %s", owner, repo, exc)
+        return {}
+
+    @staticmethod
+    def _github_branch_protected(owner: str, repo: str, branch: str, token: Optional[str]) -> bool:
+        """Best-effort: does GitHub report ``branch`` as protected?"""
+        if not owner or not repo or not branch or not token:
+            return False
+        headers = {"Accept": "application/vnd.github+json", "Authorization": f"token {token}"}
+        try:
+            resp = _http_request_with_retry(
+                "GET",
+                f"https://api.github.com/repos/{owner}/{repo}/branches/{quote(branch, safe='')}",
+                headers=headers,
+                timeout=20,
+                retries=1,
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                return bool(isinstance(data, dict) and data.get("protected"))
+        except Exception as exc:
+            logger.info("GitHub branch protection lookup failed for %s/%s@%s: %s", owner, repo, branch, exc)
+        return False
 
     @staticmethod
     def _parse_repo_input(value: str) -> Optional[tuple]:
@@ -8233,11 +8628,18 @@ class JobManager:
         token: str,
         job: Job,
         payload: Dict[str, Any],
+        *,
+        allow_existing: bool = True,
     ) -> Dict[str, Any]:
         headers = {"Authorization": f"token {token}", "Accept": "application/vnd.github+json"}
         repo_url = f"https://api.github.com/repos/{org}/{repo_name}"
         resp = _http_request_with_retry("GET", repo_url, headers=headers, timeout=20)
         if resp.status_code == 200:
+            if not allow_existing:
+                raise ValueError(
+                    f"Repository {org}/{repo_name} already exists and was not created by this job; "
+                    "choose another project name or use your own GitHub token."
+                )
             return resp.json()
         private_flag = payload.get("repo_private")
         if private_flag is None:
@@ -8401,13 +8803,29 @@ class JobManager:
             raise ValueError(f"git commit failed: {stderr}")
 
     def _git_push(self, workspace: str, branch: str, token: Optional[str], job: Job) -> None:
-        # A restarted job intentionally reuses its deterministic branch.  The
-        # branch can therefore already contain the previous attempt's commit,
-        # while this workspace was freshly cloned from the default branch.  A
-        # plain push incorrectly reports a non-fast-forward failure in that
-        # case.  Read the remote tip immediately before updating it, then use
-        # an explicit lease so an unrelated concurrent writer is never
-        # overwritten silently.
+        """Push the job's work branch under the branch policy (REFINER-G03).
+
+        Default and protected branches are refused.  A push is fast-forward
+        only, except on the job's own deterministic branch
+        ``refiner/<job id prefix>``: a restarted job re-creates that branch
+        from the default branch, so it is updated with an explicit lease on
+        the tip read just before the push.
+        """
+        info = job.repo_info if isinstance(getattr(job, "repo_info", None), dict) else {}
+        privileged = is_privileged_trust(_job_trust(job))
+        config = self._github_policy_config()
+        try:
+            branch = check_push_branch(
+                branch,
+                privileged=privileged,
+                credential_source=str(info.get("credential_source") or ""),
+                default_branch=info.get("default_branch"),
+                config=config,
+                remote_protected=bool(info.get("remote_branch_protected")),
+            )
+        except GitHubPolicyError as exc:
+            raise ValueError(f"git push refused: {exc}") from None
+        mode = _github_push_mode(branch, job_id=str(getattr(job, "job_id", "") or ""), privileged=privileged, config=config)
         remote_ref = f"refs/heads/{branch}"
         remote_result = self._git_run(
             ["git", "ls-remote", "origin", remote_ref],
@@ -8432,7 +8850,7 @@ class JobManager:
             job.append_log(f"Remote branch {branch} already points to {local_sha}; skipping push.")
             return
 
-        if remote_sha:
+        if remote_sha and mode == "force_with_lease":
             push_command = [
                 "git",
                 "push",
@@ -8441,16 +8859,23 @@ class JobManager:
                 f"HEAD:{branch}",
             ]
         else:
+            # Fast-forward only: git itself refuses to rewrite history here.
             push_command = ["git", "push", "origin", f"HEAD:{branch}"]
         result = self._git_run(push_command, cwd=workspace, job=job, token=token)
         if result.returncode != 0:
-            raise ValueError(f"git push failed: {result.stderr.strip()}")
+            stderr = result.stderr.strip()
+            if remote_sha and mode != "force_with_lease":
+                raise ValueError(
+                    f"git push failed: remote branch {branch} has commits this job does not have, "
+                    f"and force pushes are refused for branches the job did not create: {stderr}"
+                )
+            raise ValueError(f"git push failed: {stderr}")
 
     def _resolve_requirements(self, job: Job) -> Optional[str]:
         requirements_path = job.payload.get("requirements_path")
         requirements_text = job.payload.get("requirements_text")
         if requirements_path:
-            return requirements_path
+            return self._require_job_path(job, requirements_path, "requirements_path")
         if requirements_text:
             job_dir = os.path.join(JOB_ROOT, job.job_id)
             path = os.path.join(job_dir, "requirements.md")
@@ -9212,6 +9637,48 @@ def _user_settings(user: Optional[str]) -> Dict[str, Any]:
 
 def _settings_defaults_for_user(user: Optional[str]) -> Dict[str, Any]:
     return llm_defaults_from_settings(_user_settings(user))
+
+
+def _job_command_path() -> str:
+    """Minimal ``PATH`` for commands the solver runs in a user's project.
+
+    ``REFINER_JOB_PATH`` overrides it.  The default is Refiner's own
+    interpreter directory followed by the standard system directories that
+    exist on this host; per-user tool directories are never included.
+    """
+    configured = str(os.getenv("REFINER_JOB_PATH") or "").strip()
+    if configured:
+        return configured
+    candidates = [
+        os.path.dirname(os.path.abspath(sys.executable)),
+        "/usr/local/cargo/bin",
+        "/usr/local/sbin",
+        "/usr/local/bin",
+        "/usr/sbin",
+        "/usr/bin",
+        "/sbin",
+        "/bin",
+    ]
+    seen: List[str] = []
+    for entry in candidates:
+        if entry and entry not in seen and os.path.isdir(entry):
+            seen.append(entry)
+    return os.pathsep.join(seen) or os.defpath
+
+
+def _job_sandbox_dirs(job_id: str) -> Tuple[str, str]:
+    """Create the per-job ``HOME`` and ``TMPDIR`` for project commands.
+
+    They sit next to (never inside) the repository checkout under
+    ``WORKSPACE_ROOT/<job_id>``, so caches and dotfiles a command writes are
+    neither shared with other jobs nor committed or shown in the editor.
+    """
+    base = os.path.join(WORKSPACE_ROOT, job_id)
+    home = os.path.join(base, ".refiner-home")
+    tmp = os.path.join(base, ".refiner-tmp")
+    for path in (home, tmp):
+        ensure_dir_permissions(path, mode=0o700)
+    return home, tmp
 
 
 def _build_job_runtime_env(
@@ -10942,6 +11409,101 @@ def _is_admin_user(user: Optional[str]) -> bool:
             return True
         return bool(identity.get("is_admin"))
     return _user_role(user) == "admin"
+
+
+def _job_submitter_trust(user: Optional[str]) -> str:
+    """Classify the caller submitting a job: ``service``, ``admin`` or ``user``.
+
+    Must run inside the submitting request.  The worker thread that later
+    runs the job has no request context, so the result is stamped onto the
+    job (signed, see :func:`stamp_job_trust`) and read back with
+    :func:`_job_trust`.
+    """
+    if not user:
+        return TRUST_USER
+    identity = _current_auth_profile() or _current_auth_identity()
+    if isinstance(identity, dict) and str(identity.get("user") or "").strip() == user:
+        identity_type = str(identity.get("identity_type") or "").strip().lower()
+        role = str(identity.get("role") or "").strip().lower()
+        if identity_type == "service_account" or role == "service_account":
+            return TRUST_SERVICE
+    if _is_admin_user(user):
+        return TRUST_ADMIN
+    if str(_user_role(user) or "").strip().lower() == "service_account":
+        return TRUST_SERVICE
+    return TRUST_USER
+
+
+def _job_trust(job: "Job") -> str:
+    """Verified trust level of an existing job (``user`` when unsigned)."""
+    if not job:
+        return TRUST_USER
+    payload = getattr(job, "payload", None)
+    return _verify_job_trust(
+        payload if isinstance(payload, dict) else {},
+        job_id=str(getattr(job, "job_id", "") or ""),
+        owner=str(getattr(job, "owner", "") or ""),
+        secret=app.secret_key,
+    )
+
+
+def _job_value_signature(job: "Job", purpose: str, value: str) -> str:
+    """Sign a fact the server recorded about a job (see sign_job_value)."""
+    return sign_job_value(
+        app.secret_key,
+        job_id=str(getattr(job, "job_id", "") or ""),
+        owner=str(getattr(job, "owner", "") or ""),
+        purpose=purpose,
+        value=value,
+    )
+
+
+def _job_privileged_roots() -> Tuple[str, ...]:
+    return (PROJECTS_ROOT, WORKSPACE_ROOT) + tuple(JOB_EXTRA_ALLOWED_ROOTS)
+
+
+def _owner_workspace_root(owner: Optional[str]) -> str:
+    """The owner's own workspace root; relative job paths resolve here."""
+    return owner_workspace_root(PROJECTS_ROOT, owner)
+
+
+def _job_path_roots(owner: Optional[str]) -> JobPathRoots:
+    return JobPathRoots(owner_root=_owner_workspace_root(owner), privileged_roots=_job_privileged_roots())
+
+
+def _job_runtime_roots(job: "Job") -> JobRuntimeRoots:
+    """Directories an existing job may read, write and execute in."""
+    job_id = str(getattr(job, "job_id", "") or "")
+    return JobRuntimeRoots(
+        trust=_job_trust(job),
+        owner_root=_owner_workspace_root(getattr(job, "owner", None)),
+        job_dir=os.path.join(JOB_ROOT, job_id),
+        job_workspace=os.path.join(WORKSPACE_ROOT, job_id),
+        projects_root=PROJECTS_ROOT,
+        job_id=job_id,
+        privileged_roots=_job_privileged_roots(),
+    )
+
+
+def _apply_job_submission_policy(payload: Dict[str, Any], user: str, trust: str) -> None:
+    """Strip server-owned keys and confine every path in a submitted payload.
+
+    Raises :class:`JobPolicyError` when the payload names a path or a runner
+    flag that this caller may not use (REFINER-G01).
+    """
+    strip_reserved_payload_keys(payload)
+    normalize_submitted_job_paths(payload, trust=trust, roots=_job_path_roots(user))
+
+
+def _job_payload_path(job: "Job", key: str) -> Optional[str]:
+    """Return a payload path only when the job may still read it."""
+    payload = job.payload if isinstance(getattr(job, "payload", None), dict) else {}
+    value = payload.get(key)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    if not _job_runtime_roots(job).allows(value.strip()):
+        return None
+    return value.strip()
 
 
 def _job_project_id(job: "Job") -> Optional[str]:
@@ -16239,6 +16801,14 @@ def job_estimate() -> Response:
     if not user:
         return jsonify({"error": "unauthorized"}), 401
     payload = request.get_json(force=True, silent=True) or {}
+    if not isinstance(payload, dict):
+        return jsonify({"error": "invalid_payload", "details": "Job payload must be a JSON object."}), 400
+    # The estimate reads requirements_path and walks project_root, so it needs
+    # the same confinement as a real submission (REFINER-G01).
+    try:
+        _apply_job_submission_policy(payload, user, _job_submitter_trust(user))
+    except JobPolicyError as exc:
+        return jsonify(exc.to_response()), 400
     project_id = payload.get("project_id") or payload.get("project")
     team_id = payload.get("team_id") if isinstance(payload, dict) else None
     if project_id:
@@ -16731,7 +17301,23 @@ def jobs() -> Response:
         return jsonify({"error": "unauthorized"}), 401
     if request.method == "POST":
         payload = request.get_json(force=True, silent=True) or {}
+        if not isinstance(payload, dict):
+            return jsonify({"error": "invalid_payload", "details": "Job payload must be a JSON object."}), 400
         payload["owner"] = user
+        # Confine every payload path before anything reads it: the token
+        # estimate below already opens requirements_path and walks
+        # project_root (REFINER-G01).
+        trust = _job_submitter_trust(user)
+        try:
+            _apply_job_submission_policy(payload, user, trust)
+        except JobPolicyError as exc:
+            _audit_event(
+                "job_submit",
+                actor=user,
+                status="denied",
+                details={"field": exc.field, "reason": exc.message},
+            )
+            return jsonify(exc.to_response()), 400
         _apply_user_job_defaults(payload, user)
         project_id = payload.get("project_id") or payload.get("project")
         team_id = payload.get("team_id") if isinstance(payload, dict) else None
@@ -16766,7 +17352,7 @@ def jobs() -> Response:
                 ),
                 402,
             )
-        job = manager.submit_job(payload, owner=user)
+        job = manager.submit_job(payload, owner=user, trust=trust)
         manager._reserve_tokens(job, estimate)
         return jsonify(_augment_job_dict_for_user(job.to_dict(), user, job))
     status = request.args.get("status")
@@ -17475,6 +18061,7 @@ def job_editor_file(job_id: str) -> Response:
     if not isinstance(content, str):
         return jsonify({"error": "content_required"}), 400
     try:
+        _editor_assert_writable(root_entry, rel)
         data = _editor_write_file(root_entry["path"], rel, content)
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
@@ -17512,6 +18099,7 @@ def job_editor_ops(job_id: str) -> Response:
             rel = normalize(rel_path)
             if not rel:
                 return jsonify({"error": "path_required"}), 400
+            _editor_assert_writable(root_entry, rel)
             data = _editor_create_file(root_entry["path"], rel, content)
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
@@ -17526,6 +18114,7 @@ def job_editor_ops(job_id: str) -> Response:
             rel = normalize(rel_path)
             if not rel:
                 return jsonify({"error": "path_required"}), 400
+            _editor_assert_writable(root_entry, rel)
             data = _editor_delete_path(root_entry["path"], rel, force=force)
         except FileNotFoundError:
             return jsonify({"error": "not_found"}), 404
@@ -17541,6 +18130,7 @@ def job_editor_ops(job_id: str) -> Response:
             rel = normalize(rel_path)
             if not rel:
                 return jsonify({"error": "path_required"}), 400
+            _editor_assert_writable(root_entry, rel)
             data = _editor_create_dir(root_entry["path"], rel)
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
@@ -17556,6 +18146,8 @@ def job_editor_ops(job_id: str) -> Response:
             new_rel = normalize(new_path)
             if not rel or not new_rel:
                 return jsonify({"error": "path_required"}), 400
+            _editor_assert_writable(root_entry, rel)
+            _editor_assert_writable(root_entry, new_rel)
             data = _editor_rename_path(root_entry["path"], rel, new_rel)
         except FileNotFoundError:
             return jsonify({"error": "not_found"}), 404
@@ -17587,9 +18179,7 @@ def job_requirements_progress(job_id: str) -> Response:
         "message": "Awaiting requirements output.",
         "updated_at": None,
     }
-    req_path = None
-    if isinstance(job.payload, dict):
-        req_path = job.payload.get("requirements_path")
+    req_path = _job_payload_path(job, "requirements_path")
     include_global = bool(job.payload.get("include_global_requirements")) if isinstance(job.payload, dict) else False
     solution_path = None
     if isinstance(job.output_paths, dict):
@@ -17671,9 +18261,7 @@ def job_requirements_summary(job_id: str) -> Response:
         "redacted": False,
     }
 
-    req_path = None
-    if isinstance(job.payload, dict):
-        req_path = job.payload.get("requirements_path")
+    req_path = _job_payload_path(job, "requirements_path")
     include_global = bool(job.payload.get("include_global_requirements")) if isinstance(job.payload, dict) else False
 
     solution_path = None
@@ -19327,6 +19915,10 @@ def main() -> int:
     host = os.getenv("REFINER_HOST", "127.0.0.1")
     port = int(os.getenv("REFINER_PORT", "5001"))
     debug = os.getenv("REFINER_DEBUG", "0") in {"1", "true", "yes"}
+    # Job commands run as the same OS user; keep them out of this process's
+    # /proc entries (environment and memory hold the server's secrets).
+    if set_process_non_dumpable(default=True):
+        logger.info("Refiner server marked non-dumpable")
     app.run(host=host, port=port, debug=debug, threaded=True)
     return 0
 

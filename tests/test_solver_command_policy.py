@@ -79,6 +79,7 @@ def test_execute_shell_command_blocks_before_subprocess(monkeypatch, tmp_path):
         raise AssertionError("subprocess.run should not be called for blocked commands")
 
     monkeypatch.setattr(project_solver.subprocess, "run", _fake_run)
+    monkeypatch.setattr(project_solver, "run_bounded", _fake_run)
 
     actions_log = []
     failure_log = []

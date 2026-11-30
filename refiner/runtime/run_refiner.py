@@ -984,6 +984,13 @@ def run(argv: Optional[List[str]] = None) -> int:
 
     args = parser.parse_args(argv)
 
+    # The web server sets REFINER_PROCESS_NON_DUMPABLE=1 for job runners so
+    # the commands this run starts cannot read its environment through /proc
+    # (REFINER-G02).  Plain CLI use keeps the default (dumpable).
+    from refiner.runtime.env import set_process_non_dumpable
+
+    set_process_non_dumpable(default=False)
+
     # Initialize logging
     setup_logging(verbose=args.verbose, debug=args.debug, log_file=args.log_file)
     agent_role_overrides = _parse_agent_role_overrides(args.agent_role)

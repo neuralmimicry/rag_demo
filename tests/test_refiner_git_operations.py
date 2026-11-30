@@ -204,8 +204,10 @@ def test_repo_finalization_uses_git_prefix_for_post_push_sha_lookup(monkeypatch)
 
 
 def test_git_push_reuses_deterministic_restart_branch_with_lease(monkeypatch):
+    """Only the job's own refiner/<job id prefix> branch may be leased over."""
     manager = object.__new__(refiner_web.JobManager)
     job = _Job()
+    job.job_id = "abcd1234" + "0" * 24
     commands = []
 
     def fake_git_run(command, cwd, git_job=None, token=None, job=None):
@@ -214,7 +216,7 @@ def test_git_push_reuses_deterministic_restart_branch_with_lease(monkeypatch):
             return subprocess.CompletedProcess(
                 command,
                 0,
-                stdout="remote-sha\trefs/heads/refiner/restarted\n",
+                stdout="remote-sha\trefs/heads/refiner/abcd1234\n",
                 stderr="",
             )
         if command[1:3] == ["rev-parse", "HEAD"]:
@@ -222,27 +224,33 @@ def test_git_push_reuses_deterministic_restart_branch_with_lease(monkeypatch):
         return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
 
     monkeypatch.setattr(manager, "_git_run", fake_git_run)
-    manager._git_push("/tmp/refiner-git-test/repo", "refiner/restarted", "test-token", job)
+    manager._git_push("/tmp/refiner-git-test/repo", "refiner/abcd1234", "test-token", job)
 
     assert commands == [
-        ["git", "ls-remote", "origin", "refs/heads/refiner/restarted"],
+        ["git", "ls-remote", "origin", "refs/heads/refiner/abcd1234"],
         ["git", "rev-parse", "HEAD"],
         [
             "git",
             "push",
-            "--force-with-lease=refs/heads/refiner/restarted:remote-sha",
+            "--force-with-lease=refs/heads/refiner/abcd1234:remote-sha",
             "origin",
-            "HEAD:refiner/restarted",
+            "HEAD:refiner/abcd1234",
         ],
     ]
 
 
-def test_github_token_falls_back_to_deployment_environment(monkeypatch):
+def test_github_token_falls_back_to_deployment_environment_for_service_jobs(monkeypatch):
+    from refiner.runtime.job_policy import stamp_job_trust
+
     manager = object.__new__(refiner_web.JobManager)
-    job = SimpleNamespace(payload={}, owner=None)
+    payload = {}
+    stamp_job_trust(payload, job_id="svcjob", owner="svc_conductor", trust="service", secret=refiner_web.app.secret_key)
+    job = SimpleNamespace(job_id="svcjob", payload=payload, owner="svc_conductor", repo_info={})
 
     monkeypatch.setenv("GITHUB_TOKEN", "deployment-token")
     monkeypatch.delenv("GH_TOKEN", raising=False)
     monkeypatch.delenv("GITHUB_PAT", raising=False)
+    monkeypatch.delenv("REFINER_GITHUB_PLATFORM_REPOS", raising=False)
+    monkeypatch.setattr(refiner_web, "_get_secret_store", lambda owner: SimpleNamespace(get_env=lambda: {}))
 
     assert manager._get_github_token(job) == "deployment-token"

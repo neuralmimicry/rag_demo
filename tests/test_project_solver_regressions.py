@@ -90,10 +90,11 @@ def test_node_server_chain_keeps_server_alive_for_localhost_probe(monkeypatch, t
 
     monkeypatch.setattr(project_solver, "_is_port_open", lambda *_args, **_kwargs: False)
     monkeypatch.setattr(project_solver, "_wait_for_port", lambda *_args, **_kwargs: True)
-    monkeypatch.setattr(project_solver.subprocess, "Popen", lambda *_args, **_kwargs: process)
+    # Project commands start through the sandbox helpers (REFINER-G02).
+    monkeypatch.setattr(project_solver, "popen_bounded", lambda *_args, **_kwargs: process)
     monkeypatch.setattr(
-        project_solver.subprocess,
-        "run",
+        project_solver,
+        "run_bounded",
         lambda argv, **_kwargs: (
             commands.append(list(argv)) or _FakeCompletedProcess(0, "ok\n", "")
         ),
@@ -163,7 +164,7 @@ def test_execute_shell_command_treats_pytest_no_tests_as_informational(monkeypat
             stderr="",
         )
 
-    monkeypatch.setattr(project_solver.subprocess, "run", _fake_run)
+    monkeypatch.setattr(project_solver, "run_bounded", _fake_run)
     actions_log = []
     failure_log = []
 
@@ -192,7 +193,7 @@ def test_execute_shell_command_keeps_pytest_no_tests_as_failure_when_tests_exist
             stderr="",
         )
 
-    monkeypatch.setattr(project_solver.subprocess, "run", _fake_run)
+    monkeypatch.setattr(project_solver, "run_bounded", _fake_run)
     actions_log = []
     failure_log = []
 
