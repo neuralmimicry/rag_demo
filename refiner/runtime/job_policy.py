@@ -159,6 +159,20 @@ def _trust_digest(secret: Union[str, bytes, None], job_id: str, owner: str, trus
     return hmac.new(_secret_bytes(secret), message, hashlib.sha256).hexdigest()
 
 
+def sign_job_value(
+    secret: Union[str, bytes, None],
+    *,
+    job_id: str,
+    owner: str,
+    purpose: str,
+    value: str,
+) -> str:
+    """HMAC for a server-recorded job fact (for example "this job created
+    that repository") so a later read can tell it was not edited on disk."""
+    message = f"refiner-job-value:v1\n{purpose}\n{job_id}\n{owner}\n{value}".encode("utf-8")
+    return hmac.new(_secret_bytes(secret), message, hashlib.sha256).hexdigest()
+
+
 def strip_reserved_payload_keys(payload: MutableMapping[str, Any]) -> None:
     """Drop server-owned keys a client tried to supply."""
     for key in RESERVED_PAYLOAD_KEYS:
@@ -545,6 +559,7 @@ __all__: Sequence[str] = (
     "strip_reserved_payload_keys",
     "stamp_job_trust",
     "job_trust",
+    "sign_job_value",
     "owner_storage_key",
     "owner_workspace_root",
     "is_within",

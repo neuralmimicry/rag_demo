@@ -15,6 +15,7 @@ are split into `refiner_routes/*` where practical.
 import json
 import base64
 import hashlib
+import hmac
 import csv
 import io
 import logging
@@ -84,6 +85,20 @@ from refiner.runtime.llm_access import (
     user_can_use_shared_llm_credentials as _user_can_use_shared_llm_credentials,
 )
 from refiner.runtime.env import set_process_non_dumpable
+from refiner.runtime.github_policy import (
+    PURPOSE_DIRECT,
+    PURPOSE_FORK,
+    PURPOSE_STARTER,
+    SOURCE_PLATFORM,
+    GitHubCredential,
+    GitHubPolicyConfig,
+    GitHubPolicyError,
+    check_push_branch,
+    own_job_branch,
+    platform_token as _github_platform_token,
+    push_mode as _github_push_mode,
+    select_github_credential,
+)
 from refiner.runtime.managed_ide import build_handoff_payload, managed_ide_accepts_repository, submit_handoff
 from refiner.runtime.job_policy import (
     JobPathRoots,
@@ -98,6 +113,7 @@ from refiner.runtime.job_policy import (
     owner_workspace_root,
     require_within as _require_within,
     resolve_job_output_path,
+    sign_job_value,
     split_paths_env,
     stamp_job_trust,
     strip_reserved_payload_keys,
@@ -8059,23 +8075,58 @@ class JobManager:
         owner, repo = self._parse_repo_input(repo_input)
         if not owner or not repo:
             raise ValueError("Invalid GitHub repo input. Use owner/repo or full URL.")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", owner) or not re.fullmatch(r"[A-Za-z0-9_.-]+", repo):
+            raise ValueError("Invalid GitHub repo input. Use owner/repo or full URL.")
         fork_org = (payload.get("fork_org") or DEFAULT_FORK_ORG).strip()
-        token = self._get_github_token(job)
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", fork_org):
+            raise ValueError("Invalid fork organisation.")
         skip_fork = bool(payload.get("skip_fork")) or owner == fork_org
+        privileged = is_privileged_trust(_job_trust(job))
+        config = self._github_policy_config()
+        branch_name = (payload.get("work_branch") or own_job_branch(job.job_id)).strip()
         fork_repo = None
         fork = None
+        # The deployment token never follows a user-supplied repository on
+        # its own; see refiner/runtime/github_policy.py (REFINER-G03).
+        if skip_fork:
+            credential = self._select_github_credential(job, purpose=PURPOSE_DIRECT, repos=[f"{owner}/{repo}"])
+        else:
+            fork_repo = self._build_fork_repo_name(repo, job.owner or "user", job.project_name or repo)
+            credential = self._select_github_credential(
+                job,
+                purpose=PURPOSE_FORK,
+                repos=[f"{owner}/{repo}", f"{fork_org}/{fork_repo}"],
+            )
+        token = credential.token
+        if not token and credential.reason and (_github_platform_token() or not skip_fork):
+            raise ValueError(f"GitHub token unavailable: {credential.reason}.")
+        repo_default_branch: Optional[str] = None
         if skip_fork:
             job.append_log(f"Using existing repo without fork: {owner}/{repo}")
             default_branch = payload.get("repo_branch") or "main"
             fork_org = owner
             fork_repo = repo
+            repo_default_branch = str(self._github_repo_metadata(owner, repo, token).get("default_branch") or "") or None
+            if not repo_default_branch and not payload.get("repo_branch"):
+                repo_default_branch = default_branch
         else:
-            if not token:
-                raise ValueError("Missing GitHub token. Add GITHUB_TOKEN in Credentials Vault or per-job secrets.")
-            fork_repo = self._build_fork_repo_name(repo, job.owner or "user", job.project_name or repo)
             job.append_log(f"Preparing GitHub workspace for {owner}/{repo} -> {fork_org}/{fork_repo}")
             fork = self._ensure_fork(owner, repo, fork_org, fork_repo, token, job)
             default_branch = fork.get("default_branch") or payload.get("repo_branch") or "main"
+            repo_default_branch = str(fork.get("default_branch") or "") or None
+        fork_name_for_check = fork.get("name") if fork else fork_repo
+        remote_protected = self._github_branch_protected(fork_org, str(fork_name_for_check or ""), branch_name, token)
+        try:
+            branch_name = check_push_branch(
+                branch_name,
+                privileged=privileged,
+                credential_source=credential.source,
+                default_branch=repo_default_branch,
+                config=config,
+                remote_protected=remote_protected,
+            )
+        except GitHubPolicyError as exc:
+            raise ValueError(f"Work branch refused: {exc}") from None
         workspace = os.path.join(WORKSPACE_ROOT, job.job_id, repo)
         if os.path.exists(workspace):
             try:
@@ -8087,7 +8138,6 @@ class JobManager:
         fork_name = fork.get("name") if fork else fork_repo
         clone_url = f"https://github.com/{fork_org}/{fork_name}.git"
         self._git_clone(clone_url, workspace, default_branch, token, job)
-        branch_name = (payload.get("work_branch") or f"refiner/{job.job_id[:8]}").strip()
         self._git_checkout(workspace, branch_name, job)
 
         rollback_commit = str(payload.get("rollback_commit") or "").strip()
@@ -8133,6 +8183,9 @@ class JobManager:
             "workspace": workspace,
             "clone_url": clone_url,
             "skip_fork": skip_fork,
+            "default_branch": repo_default_branch,
+            "remote_branch_protected": bool(remote_protected),
+            "credential_source": credential.source,
         }
         if not job.project_name:
             job.project_name = repo
@@ -8203,14 +8256,47 @@ class JobManager:
             return True
 
         fork_org = (payload.get("fork_org") or DEFAULT_FORK_ORG).strip()
-        token = self._get_github_token(job)
-        if not token:
-            raise ValueError("Missing GitHub token. Add GITHUB_TOKEN in Credentials Vault or per-job secrets.")
-
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", fork_org):
+            raise ValueError("Invalid fork organisation.")
         repo_name = self._build_fork_repo_name(_slugify(project_name), job.owner or "user", project_name)
-        job.append_log(f"Creating starter repo {fork_org}/{repo_name}")
-        repo_data = self._ensure_repo_exists(fork_org, repo_name, token, job, payload)
+        full_name = f"{fork_org}/{repo_name}"
+        # A restarted job may reuse the repository it created earlier; any
+        # other existing repository is off limits to the deployment token
+        # (REFINER-G03).
+        created_by_this_job = self._starter_repo_created_by_job(job, full_name)
+        credential = self._select_github_credential(
+            job,
+            purpose=PURPOSE_STARTER,
+            repos=[full_name],
+            creates_new_repo=True,
+        )
+        token = credential.token
+        if not token:
+            raise ValueError(f"Missing GitHub token: {credential.reason or 'add GITHUB_TOKEN in Credentials Vault or per-job secrets'}.")
+        branch_name = (payload.get("work_branch") or own_job_branch(job.job_id)).strip()
+        try:
+            branch_name = check_push_branch(
+                branch_name,
+                privileged=is_privileged_trust(_job_trust(job)),
+                credential_source=credential.source,
+                default_branch="main",
+                config=self._github_policy_config(),
+            )
+        except GitHubPolicyError as exc:
+            raise ValueError(f"Work branch refused: {exc}") from None
+
+        job.append_log(f"Creating starter repo {full_name}")
+        repo_data = self._ensure_repo_exists(
+            fork_org,
+            repo_name,
+            token,
+            job,
+            payload,
+            allow_existing=(credential.source != SOURCE_PLATFORM or created_by_this_job),
+        )
         default_branch = repo_data.get("default_branch") or "main"
+        if branch_name == default_branch:
+            raise ValueError(f"Work branch refused: {branch_name!r} is the repository's default branch")
         workspace = os.path.join(WORKSPACE_ROOT, job.job_id, repo_name)
         if os.path.exists(workspace):
             try:
@@ -8221,7 +8307,6 @@ class JobManager:
 
         clone_url = f"https://github.com/{fork_org}/{repo_name}.git"
         self._git_clone(clone_url, workspace, default_branch, token, job)
-        branch_name = (payload.get("work_branch") or f"refiner/{job.job_id[:8]}").strip()
         self._git_checkout(workspace, branch_name, job)
 
         requirements_rel = (payload.get("requirements_relpath") or "requirements.md").strip()
@@ -8249,6 +8334,9 @@ class JobManager:
             "branch": branch_name,
             "workspace": workspace,
             "clone_url": clone_url,
+            "default_branch": default_branch,
+            "credential_source": credential.source,
+            "starter_sig": _job_value_signature(job, "starter-repo", full_name),
         }
         if not job.project_name:
             job.project_name = project_name
@@ -8312,35 +8400,143 @@ class JobManager:
             job.append_log(f"Repo ready: {repo_url} (branch: {branch})")
             job.repo_info["repo_url"] = repo_url
 
-    def _get_github_token(self, job: Job) -> Optional[str]:
-        job_secrets = job.payload.get("job_secrets") or []
+    @staticmethod
+    def _github_policy_config() -> GitHubPolicyConfig:
+        return GitHubPolicyConfig.from_env(starter_org=DEFAULT_FORK_ORG)
+
+    @staticmethod
+    def _github_user_tokens(job: Job) -> Tuple[Optional[str], Optional[str]]:
+        """The job's own token and the owner's vault token, if any."""
+        payload = getattr(job, "payload", None)
+        payload = payload if isinstance(payload, dict) else {}
+        job_secrets = payload.get("job_secrets") or []
         candidates = ["GITHUB_TOKEN", "GH_TOKEN", "GITHUB_PAT"]
+        job_token: Optional[str] = None
         if isinstance(job_secrets, list):
             for entry in job_secrets:
                 if not isinstance(entry, dict):
                     continue
                 name = (entry.get("name") or "").strip()
                 if name in candidates:
-                    return (entry.get("value") or "").strip()
+                    job_token = (entry.get("value") or "").strip() or None
+                    break
         elif isinstance(job_secrets, dict):
             for key in candidates:
                 if key in job_secrets:
-                    return str(job_secrets.get(key) or "").strip()
-        if job.owner:
+                    job_token = str(job_secrets.get(key) or "").strip() or None
+                    break
+        owner_token: Optional[str] = None
+        if getattr(job, "owner", None):
             env = _get_secret_store(job.owner).get_env()
             for key in candidates:
                 if env.get(key):
-                    return env.get(key)
-        # The deployment may provide the same credential as a container
-        # environment variable.  This is the normal path for service-owned
-        # jobs, where no per-job secret is submitted.  Keep this fallback
-        # after scoped job and owner credentials so an explicit credential
-        # always wins.
-        for key in candidates:
-            value = os.getenv(key, "").strip()
-            if value:
-                return value
-        return None
+                    owner_token = str(env.get(key)).strip() or None
+                    break
+        return job_token, owner_token
+
+    def _select_github_credential(
+        self,
+        job: Job,
+        *,
+        purpose: str,
+        repos: List[str],
+        creates_new_repo: bool = False,
+    ) -> GitHubCredential:
+        """Apply the GitHub credential policy (REFINER-G03) to one operation."""
+        job_token, owner_token = self._github_user_tokens(job)
+        credential = select_github_credential(
+            job_token=job_token,
+            owner_token=owner_token,
+            platform=_github_platform_token(),
+            privileged=is_privileged_trust(_job_trust(job)),
+            purpose=purpose,
+            repos=repos,
+            config=self._github_policy_config(),
+            creates_new_repo=creates_new_repo,
+        )
+        if credential.reason and not credential.token:
+            try:
+                job.append_log(f"GitHub credential refused: {credential.reason}")
+            except Exception:
+                pass
+        return credential
+
+    @staticmethod
+    def _starter_repo_created_by_job(job: Job, full_name: str) -> bool:
+        info = getattr(job, "repo_info", None)
+        info = info if isinstance(info, dict) else {}
+        if info.get("source") != "starter":
+            return False
+        recorded = f"{info.get('fork_org') or info.get('owner')}/{info.get('fork_repo') or info.get('repo')}"
+        if recorded.lower() != full_name.lower():
+            return False
+        signature = str(info.get("starter_sig") or "")
+        return bool(signature) and hmac.compare_digest(signature, _job_value_signature(job, "starter-repo", full_name))
+
+    def _get_github_token(self, job: Job) -> Optional[str]:
+        """Token for the job's prepared repository, per the GitHub policy.
+
+        Uses ``job.repo_info`` (written by ``_prepare_repo`` or the starter
+        flow) to work out which repositories the push touches.  Returns None
+        when policy refuses every available credential.
+        """
+        info = getattr(job, "repo_info", None)
+        info = info if isinstance(info, dict) else {}
+        source_repo = f"{info.get('owner') or ''}/{info.get('repo') or ''}"
+        target_repo = f"{info.get('fork_org') or info.get('owner') or ''}/{info.get('fork_repo') or info.get('repo') or ''}"
+        repos = [name for name in dict.fromkeys([source_repo, target_repo]) if name.strip("/") and "/" in name.strip("/")]
+        if info.get("source") == "starter":
+            purpose = PURPOSE_STARTER
+            creates_new_repo = self._starter_repo_created_by_job(job, target_repo)
+        else:
+            purpose = PURPOSE_DIRECT if info.get("skip_fork") else PURPOSE_FORK
+            creates_new_repo = False
+        return self._select_github_credential(
+            job,
+            purpose=purpose,
+            repos=repos,
+            creates_new_repo=creates_new_repo,
+        ).token
+
+    @staticmethod
+    def _github_repo_metadata(owner: str, repo: str, token: Optional[str]) -> Dict[str, Any]:
+        """Best-effort ``GET /repos/{owner}/{repo}``; ``{}`` on any failure."""
+        if not owner or not repo:
+            return {}
+        headers = {"Accept": "application/vnd.github+json"}
+        if token:
+            headers["Authorization"] = f"token {token}"
+        try:
+            resp = _http_request_with_retry(
+                "GET", f"https://api.github.com/repos/{owner}/{repo}", headers=headers, timeout=20, retries=1
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                return data if isinstance(data, dict) else {}
+        except Exception as exc:
+            logger.info("GitHub repository metadata lookup failed for %s/%s: %s", owner, repo, exc)
+        return {}
+
+    @staticmethod
+    def _github_branch_protected(owner: str, repo: str, branch: str, token: Optional[str]) -> bool:
+        """Best-effort: does GitHub report ``branch`` as protected?"""
+        if not owner or not repo or not branch or not token:
+            return False
+        headers = {"Accept": "application/vnd.github+json", "Authorization": f"token {token}"}
+        try:
+            resp = _http_request_with_retry(
+                "GET",
+                f"https://api.github.com/repos/{owner}/{repo}/branches/{quote(branch, safe='')}",
+                headers=headers,
+                timeout=20,
+                retries=1,
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                return bool(isinstance(data, dict) and data.get("protected"))
+        except Exception as exc:
+            logger.info("GitHub branch protection lookup failed for %s/%s@%s: %s", owner, repo, branch, exc)
+        return False
 
     @staticmethod
     def _parse_repo_input(value: str) -> Optional[tuple]:
@@ -8432,11 +8628,18 @@ class JobManager:
         token: str,
         job: Job,
         payload: Dict[str, Any],
+        *,
+        allow_existing: bool = True,
     ) -> Dict[str, Any]:
         headers = {"Authorization": f"token {token}", "Accept": "application/vnd.github+json"}
         repo_url = f"https://api.github.com/repos/{org}/{repo_name}"
         resp = _http_request_with_retry("GET", repo_url, headers=headers, timeout=20)
         if resp.status_code == 200:
+            if not allow_existing:
+                raise ValueError(
+                    f"Repository {org}/{repo_name} already exists and was not created by this job; "
+                    "choose another project name or use your own GitHub token."
+                )
             return resp.json()
         private_flag = payload.get("repo_private")
         if private_flag is None:
@@ -8600,13 +8803,29 @@ class JobManager:
             raise ValueError(f"git commit failed: {stderr}")
 
     def _git_push(self, workspace: str, branch: str, token: Optional[str], job: Job) -> None:
-        # A restarted job intentionally reuses its deterministic branch.  The
-        # branch can therefore already contain the previous attempt's commit,
-        # while this workspace was freshly cloned from the default branch.  A
-        # plain push incorrectly reports a non-fast-forward failure in that
-        # case.  Read the remote tip immediately before updating it, then use
-        # an explicit lease so an unrelated concurrent writer is never
-        # overwritten silently.
+        """Push the job's work branch under the branch policy (REFINER-G03).
+
+        Default and protected branches are refused.  A push is fast-forward
+        only, except on the job's own deterministic branch
+        ``refiner/<job id prefix>``: a restarted job re-creates that branch
+        from the default branch, so it is updated with an explicit lease on
+        the tip read just before the push.
+        """
+        info = job.repo_info if isinstance(getattr(job, "repo_info", None), dict) else {}
+        privileged = is_privileged_trust(_job_trust(job))
+        config = self._github_policy_config()
+        try:
+            branch = check_push_branch(
+                branch,
+                privileged=privileged,
+                credential_source=str(info.get("credential_source") or ""),
+                default_branch=info.get("default_branch"),
+                config=config,
+                remote_protected=bool(info.get("remote_branch_protected")),
+            )
+        except GitHubPolicyError as exc:
+            raise ValueError(f"git push refused: {exc}") from None
+        mode = _github_push_mode(branch, job_id=str(getattr(job, "job_id", "") or ""), privileged=privileged, config=config)
         remote_ref = f"refs/heads/{branch}"
         remote_result = self._git_run(
             ["git", "ls-remote", "origin", remote_ref],
@@ -8631,7 +8850,7 @@ class JobManager:
             job.append_log(f"Remote branch {branch} already points to {local_sha}; skipping push.")
             return
 
-        if remote_sha:
+        if remote_sha and mode == "force_with_lease":
             push_command = [
                 "git",
                 "push",
@@ -8640,10 +8859,17 @@ class JobManager:
                 f"HEAD:{branch}",
             ]
         else:
+            # Fast-forward only: git itself refuses to rewrite history here.
             push_command = ["git", "push", "origin", f"HEAD:{branch}"]
         result = self._git_run(push_command, cwd=workspace, job=job, token=token)
         if result.returncode != 0:
-            raise ValueError(f"git push failed: {result.stderr.strip()}")
+            stderr = result.stderr.strip()
+            if remote_sha and mode != "force_with_lease":
+                raise ValueError(
+                    f"git push failed: remote branch {branch} has commits this job does not have, "
+                    f"and force pushes are refused for branches the job did not create: {stderr}"
+                )
+            raise ValueError(f"git push failed: {stderr}")
 
     def _resolve_requirements(self, job: Job) -> Optional[str]:
         requirements_path = job.payload.get("requirements_path")
@@ -11212,11 +11438,23 @@ def _job_trust(job: "Job") -> str:
     """Verified trust level of an existing job (``user`` when unsigned)."""
     if not job:
         return TRUST_USER
+    payload = getattr(job, "payload", None)
     return _verify_job_trust(
-        job.payload if isinstance(job.payload, dict) else {},
+        payload if isinstance(payload, dict) else {},
         job_id=str(getattr(job, "job_id", "") or ""),
         owner=str(getattr(job, "owner", "") or ""),
         secret=app.secret_key,
+    )
+
+
+def _job_value_signature(job: "Job", purpose: str, value: str) -> str:
+    """Sign a fact the server recorded about a job (see sign_job_value)."""
+    return sign_job_value(
+        app.secret_key,
+        job_id=str(getattr(job, "job_id", "") or ""),
+        owner=str(getattr(job, "owner", "") or ""),
+        purpose=purpose,
+        value=value,
     )
 
 
