@@ -362,6 +362,19 @@ Notes:
   - `REFINER_CHAIN_APP_ID=refiner`
 - When `REFINER_CHAIN_API_BASE` is configured, Refiner mirrors successful local/OIDC/SSO logins to `nmchain` and routes token top-up, grant, cashout, refund, reservation, release, debit, and sync writes through the chain-backed ledger.
 - When `REFINER_BILLING_API_BASE` is configured, Refiner proxies browser token routes and Billing Intelligence dashboard routes to Billing and uses Billing's internal account/event/payment APIs for service-side accounting.
+- When a Billing write fails, Refiner records the event in its local ledger, as before, so the request is not blocked.
+  - It also queues the event in a durable outbox, `<REFINER_JOB_DIR>/billing_outbox`, which all replicas share on the job-data volume.
+  - The event covers token reserves, releases, debits, grants and payment captures.
+  - A background replayer sends each queued event to Billing with the same `request_id` it first used. nmchain answers "already processed" for a request it has already applied, and the replayer counts that as delivered. Each event is therefore charged at most once.
+  - Settings:
+    - `REFINER_BILLING_OUTBOX_REPLAY_SEC` (default `30`; `0` turns the replayer off);
+    - `REFINER_BILLING_OUTBOX_BACKOFF_SEC` (default `30`) and `REFINER_BILLING_OUTBOX_MAX_BACKOFF_SEC` (default `3600`), the exponential retry delay;
+    - `REFINER_BILLING_OUTBOX_CLAIM_TTL_SEC` (default `600`), after which an event claimed by a replica that died is retried;
+    - `REFINER_BILLING_OUTBOX_DIR`, which moves the outbox elsewhere.
+  - Monitoring:
+    - Prometheus: `refiner_billing_outbox_pending`, `refiner_billing_outbox_oldest_age_seconds`, `refiner_billing_outbox_enqueued_total{kind}` and `refiner_billing_outbox_replayed_total{outcome}`.
+    - The same backlog appears in `GET /api/admin/stats` under `billing_outbox`.
+    - Alert when `oldest_age_seconds` keeps growing.
 
 ### Container build and deployment (Podman + Kubernetes)
 The `Containerfile` is now aligned for both local container runtime use and Kubernetes:
