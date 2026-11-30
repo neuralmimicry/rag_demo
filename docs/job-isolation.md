@@ -1,0 +1,233 @@
+# Job isolation: paths, environment and GitHub access
+
+Refiner is a multi-tenant public gateway. Any signed-in user can submit a job.
+The job worker then reads, writes and runs commands in the directories that job
+names, and may push to GitHub. This page describes the rules that keep one
+user's job away from other tenants' data and from the platform's credentials.
+It also lists the settings that control those rules.
+
+The rules come from the November 2026 estate audit:
+
+- REFINER-G01 covers job paths.
+- REFINER-G02 covers the job and command environment.
+- REFINER-G03 covers GitHub credentials and pushes.
+
+The code lives in these files:
+
+- `refiner/runtime/job_policy.py`: trust stamp, path confinement, `extra_args`.
+- `refiner/runtime/env.py`: the job runner's environment allowlist and the non-dumpable flag.
+- `refiner/workflows/solver/sandbox.py` and `_rlimit_exec.py`: environment, timeout and limits for project commands.
+- `refiner/runtime/github_policy.py`: credential choice, branch and force-push rules.
+
+## Submitter trust
+
+Each job records how far its submitter was trusted:
+
+- `service`: a Customers service account, for example Conductor.
+- `admin`: a user with `refiner:control`, or the admin role.
+- `user`: everyone else.
+
+The worker has no request context, so `POST /api/jobs` stamps the level onto
+the payload as `_submitter_trust` and `_submitter_trust_sig`. The signature is
+an HMAC-SHA256 over the job id, the owner and the level, keyed with the session
+secret (`REFINER_SECRET_KEY`). Clients cannot supply these keys. A stamp that
+does not verify counts as `user`; that happens when it is copied, edited on
+disk, or follows a job to a new owner. Jobs created before this change have no
+stamp, so they also count as `user`.
+
+> Rotating `REFINER_SECRET_KEY` turns every existing job into a `user` job. So
+> does running without a fixed key, because the key then changes on each
+> restart. Resumed Conductor jobs then lose the deployment GitHub token. Set
+> `REFINER_SECRET_KEY` (and `REFINER_REQUIRE_SECRET_KEY=1`) in production.
+
+## Paths (REFINER-G01)
+
+**Owner workspace root.** Every owner has `<REFINER_JOB_DIR>/projects/by-owner/<owner key>`.
+The owner key is a slug of the user name plus 12 hex characters of its SHA-256.
+New local projects are created there.
+
+**Submission.** `POST /api/jobs` and `POST /api/jobs/estimate` apply these rules:
+
+| Field | Ordinary user | Admin / service account |
+|---|---|---|
+| `project_root`, `delivery_project_root`, `requirements_path`, `delivery_config`, `delivery_project_solution`, `project_output_dir`, path items in `context_sources` | Relative only. Resolved with `realpath` inside the owner workspace root. Absolute paths, `..`, and symlinks that leave the root are refused. | As for a user, or absolute inside `projects/`, `workspaces/` or `REFINER_JOB_ALLOWED_ROOTS` |
+| `output_path`, `output`, `topic_output`, `jira_output`, `confluence_output`, `pipeline_output`, `references_output` | Relative. Resolved inside the job's own directory. | Also absolute, inside the allowed roots |
+| `repo_subdir`, `requirements_relpath` | Relative, inside the clone, checked again after cloning | Same |
+| `extra_args` | Only flags that take no path, URL or credential: `--llm-timeout`, `--llm-max-tokens`, `--post-comments`, `--post-target`, `--dry-run` and the other entries in `USER_EXTRA_ARG_FLAGS`. Each flag must be spelt in full. | Unrestricted |
+
+A refused payload gets HTTP 400 with this body:
+
+```json
+{"error": "job_policy_violation", "field": "project_root", "details": "absolute paths are not allowed; use a path relative to your workspace"}
+```
+
+**Run time.** The worker checks every payload path again before it uses it.
+Each job may use the following directories:
+
+- its owner's workspace root;
+- its own job directory;
+- its own `workspaces/<job id>` directory;
+- for older jobs, the single legacy `projects/<slug>-<job id prefix>` directory;
+- for privileged jobs, the allowed roots above.
+
+A path outside these blocks the job ("Job path refused").
+
+**Job editor.** The editor validates its roots again on every call and drops any
+root that now resolves elsewhere. For research jobs it never writes the job's
+control files: `job.json`, `job.log`, `events.jsonl`, `.git-askpass.sh` and
+`refunds/`.
+
+## Environment (REFINER-G02)
+
+### Job runner
+
+The `python -m refiner.run_refiner` process does not copy the server
+environment. It gets only the following:
+
+- **Server names on the allowlist.** These are `JOB_RUNNER_ENV_NAMES` and
+  `JOB_RUNNER_ENV_PREFIXES` in `refiner/runtime/env.py`. They cover process
+  basics, CA and proxy settings, package indexes, and the configuration and
+  credentials the runner itself calls with: `REFINER_AI_*`, `REFINER_GAIL_*`,
+  `SOLVER_*`, `OPENAI_*`, `GEMINI_*`, `OLLAMA_*`, `JIRA_*`, `CONFLUENCE_*`,
+  search keys and others. Names that look like database URLs, DSNs or private
+  keys are dropped even when a prefix matches. So are `REFINER_SECRET_KEY` and
+  `GOOGLE_APPLICATION_CREDENTIALS`.
+- **The owner's own Credentials Vault entries and per-job secrets.** Reserved
+  names are excluded. These include `PATH`, `HOME`, `LD_*`, `PYTHON*`,
+  `REFINER_*`, `GAIL_*`, `SOLVER_*`, `GIT_*`, the proxy and CA variables,
+  `NODE_OPTIONS`, and the `CODEX_*`/`OPENCODE_*` binary and install-command
+  settings. Any of these could change what the runner executes, where it
+  sends its credentials, or how usage is billed.
+- **The LLM credentials the billing rules allow**, as before.
+- **Per-job settings.** `TMPDIR` is set to `workspaces/<job id>/.refiner-tmp`.
+  The runner also gets `REFINER_JOB_HOME`, `REFINER_JOB_TMPDIR`,
+  `REFINER_JOB_PATH`, and `REFINER_JOB_USER_SECRET_NAMES` (the names that came
+  from the user).
+
+Nothing else reaches the runner. In particular it does not get the session
+secret, the auth database credentials, the deployment `GITHUB_TOKEN`, or the
+Customers, Billing, nmchain, Conductor, bootstrap and managed-IDE tokens.
+
+### Project commands
+
+These are the commands the solver runs in the user's project (`pytest`,
+`npm install`, `node server.js`, dev servers) and the delivery pipeline's
+stage commands. They get an even smaller environment, from
+`build_command_env`:
+
+- `PATH` from `REFINER_JOB_PATH`. By default this is Refiner's interpreter
+  directory plus the standard system directories.
+- `HOME` from `REFINER_JOB_HOME` and `TMPDIR` from `REFINER_JOB_TMPDIR`. Both
+  are per job and sit outside the checkout.
+- Locale, `TZ`, `TERM`, the CA bundle variables, `RUSTUP_HOME`,
+  `RUSTUP_TOOLCHAIN`, `JAVA_HOME` and `GOROOT`.
+- The proxy and package-index variables, but only when their URLs carry no
+  credentials.
+- `CI=1` and `PYTHONDONTWRITEBYTECODE=1`.
+- The step's own `env`.
+
+They get no LLM key, no Gail token and no Atlassian credentials.
+
+Each command also runs under these limits:
+
+- a process-group timeout, capped by `SOLVER_COMMAND_MAX_TIMEOUT_SEC`;
+- `stdin` from `/dev/null`;
+- POSIX limits set by a small launcher before `exec`: CPU seconds, largest
+  file size and open files, plus no core dumps and an optional address-space
+  limit.
+
+Coding-agent CLIs (Codex, OpenCode) keep the runner's `HOME` and the one LLM
+key they need. They lose the Gail, Atlassian, search and `REFINER_*` settings.
+
+A delivery config's MCP `auth_token_env` may name only the job's own secrets.
+
+### Non-dumpable processes
+
+The web server always marks itself non-dumpable on Linux, unless you set
+`REFINER_PROCESS_NON_DUMPABLE=0`. Job runners do the same, because the server
+passes them `REFINER_PROCESS_NON_DUMPABLE=1`. Commands running as the same OS
+user then cannot read those processes' environment or memory through `/proc`.
+
+## GitHub (REFINER-G03)
+
+### Credentials
+
+1. A token the user supplied wins. That is `GITHUB_TOKEN`, `GH_TOKEN` or
+   `GITHUB_PAT`, from the job's secrets or from the Credentials Vault.
+2. The deployment token is used only in these cases:
+   - The job is privileged (admin or service account) and every repository
+     it touches matches `REFINER_GITHUB_PLATFORM_REPOS`, when that is set.
+   - The job is an ordinary user's and every repository matches
+     `REFINER_GITHUB_PLATFORM_USER_REPOS` (empty by default).
+   - The job is an ordinary user's and creates a new starter repository in
+     `REFINER_FORK_ORG`. A starter repository that already exists is reused
+     only when this job created it, as shown by a signed record.
+
+Otherwise the job fails before cloning, with "this repository needs your own
+GitHub token".
+
+### Branches
+
+The following pushes are refused:
+
+- the repository's default branch;
+- branches GitHub reports as protected;
+- branches matching `REFINER_GITHUB_PROTECTED_BRANCHES`.
+
+The exception is a privileged job with `REFINER_GITHUB_ALLOW_DEFAULT_BRANCH_PUSH=1`.
+
+With the deployment token, branches must also start with an allowed prefix:
+
+- `refiner/` for ordinary users;
+- `refiner/` or `conductor/` for privileged jobs.
+
+### Force pushes
+
+Pushes are fast-forward only. There are two exceptions:
+
+- The job's own `refiner/<job id prefix>` branch is updated with
+  `--force-with-lease`, because a restarted job re-creates it.
+- Privileged jobs may force-push branches under
+  `REFINER_GITHUB_FORCE_PUSH_PREFIXES`.
+
+## Settings
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `REFINER_JOB_ALLOWED_ROOTS` | empty | Extra absolute roots (comma or `:` separated) that admin and service jobs may name |
+| `REFINER_JOB_ENV_PASSTHROUGH` | empty | Extra server variables for the job runner: names, or `PREFIX_*` |
+| `REFINER_COMMAND_ENV_PASSTHROUGH` | empty | Extra variables for project commands. Use it for non-secret toolchain settings only. |
+| `REFINER_JOB_PATH` | interpreter dir + `/usr/local/{cargo/,}bin`, `/usr/{s,}bin`, `/{s,}bin` | `PATH` for project commands |
+| `REFINER_PROCESS_NON_DUMPABLE` | `1` for the server and job runners | Set to `0` to allow core dumps and same-user `ptrace` (debugging only) |
+| `SOLVER_COMMAND_MAX_TIMEOUT_SEC` | `1800` | Upper bound on any project command's timeout |
+| `SOLVER_COMMAND_RLIMITS` | `1` | Set to `0` to turn the resource-limit launcher off |
+| `SOLVER_COMMAND_RLIMIT_CPU_SEC` | `1800` | CPU seconds per command (`0` means no limit) |
+| `SOLVER_COMMAND_RLIMIT_FSIZE_MB` | `2048` | Largest file a command may write |
+| `SOLVER_COMMAND_RLIMIT_NOFILE` | `4096` | Open files per process |
+| `SOLVER_COMMAND_RLIMIT_AS_MB` | `0` (off) | Address space; leave it off for Node or Go projects |
+| `REFINER_GITHUB_PLATFORM_REPOS` | empty (any) | `owner/repo` or `owner/*` patterns the deployment token may touch for privileged jobs |
+| `REFINER_GITHUB_PLATFORM_USER_REPOS` | empty (none) | Patterns where ordinary users' jobs may use the deployment token |
+| `REFINER_GITHUB_PLATFORM_STARTER_REPOS` | `1` | Set to `0` to stop users creating starter repos with the deployment token |
+| `REFINER_GITHUB_USER_BRANCH_PREFIXES` | `refiner/` | Branch prefixes for user jobs on the deployment token |
+| `REFINER_GITHUB_SERVICE_BRANCH_PREFIXES` | `refiner/,conductor/` | Branch prefixes for privileged jobs on the deployment token |
+| `REFINER_GITHUB_PROTECTED_BRANCHES` | `main,master,trunk,develop,production,release/*,gh-pages` | Branch patterns no job may push |
+| `REFINER_GITHUB_ALLOW_DEFAULT_BRANCH_PUSH` | `0` | Set to `1` to let privileged jobs push default or protected branches |
+| `REFINER_GITHUB_FORCE_PUSH_PREFIXES` | empty | Branch prefixes that privileged jobs may force-push, for example `conductor/` |
+
+## What this does not do
+
+These rules are defence in depth, not a sandbox.
+
+- **Same container.** Project commands run arbitrary repository code as the
+  same OS user, in the same container as the web server. They can still:
+  - read anything that user can read, including other tenants' job data on
+    the shared job volume;
+  - read the mounted service-account token, unless automounting is disabled;
+  - reach cluster services over the network.
+- **What full isolation needs.** Isolating commands properly needs one of:
+  - a per-job Kubernetes Job or pod that mounts only that job's workspace,
+    with no service-account token and an egress policy that blocks cluster
+    CIDRs;
+  - as an interim, a namespace sandbox such as bubblewrap or nsjail.
+- **Coding agents.** Coding-agent CLIs still receive the job's LLM key by
+  design.

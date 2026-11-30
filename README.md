@@ -119,6 +119,8 @@ The web UI is backed by the same Flask server module (`refiner.refiner_web`). It
 - Assistant + planning: `/api/assistant/requirements`, `/api/assistant/form-fill`, `/api/assistant/rag-mcp`, `/api/assistant/onboarding/plan`, `/api/assistant/aaron/respond`, `/api/assistant/channels/telegram/webhook`, `/api/assistant/channels/whatsapp/webhook`, `/api/playground/plan`, `/api/execution/plan`
 - Voice + capture: `/api/voice/tokens`, `/api/voice/capture`, `/api/voice/siri`, `/api/voice/alexa`, `/api/voice/google`, `/api/voice/stt`
 - Jobs + workspaces: `/api/jobs`, `/api/jobs/estimate`, `/api/jobs/<job_id>/workspace`, `/api/jobs/<job_id>/editor/*`, `/api/jobs/<job_id>/logs`, `/api/jobs/<job_id>/actions`, `/api/jobs/<job_id>/transfer`, `/api/jobs/<job_id>/archive`
+  - Paths in a job payload (`project_root`, `requirements_path`, output overrides and so on) are relative to the caller's workspace.
+  - A path outside that workspace gets `400 job_policy_violation`; see [docs/job-isolation.md](docs/job-isolation.md).
 - Inbox automation: `/api/todos`, `/api/todos/next`, `/api/todos/<todo_id>/route`, `/api/todos/<todo_id>/schedule`, `/api/schedules`, `/api/subtasks`
 - Access + collaboration: `/api/projects`, `/api/teams`, `/api/teams/<team_id>/tokens`, `/api/access/tree`, `/api/sessions`, `/api/sessions/<session_id>/stream`
 - Admin + operations: `/api/health`, `/api/version`, `/api/capabilities`, `/api/admin/stats`, `/api/admin/ai-orchestration`, `/api/admin/assistant/analytics`, `/api/workers/telemetry`, `/api/audit`, `/api/secrets`, `/api/github/tree`
@@ -1198,6 +1200,10 @@ Key controls (config/env)
 6. Login throttling: `REFINER_LOGIN_MAX_ATTEMPTS=10` and `REFINER_LOGIN_WINDOW_SEC=300`.
 7. Job retention: `REFINER_JOB_RETENTION_DAYS=30` (or per policy).
 8. SSRF controls: `REFINER_URL_ALLOWLIST=example.com,example.org` and `REFINER_ALLOW_PRIVATE_URLS=0`.
+9. Job isolation: [docs/job-isolation.md](docs/job-isolation.md) explains the rules and lists every setting.
+   - Paths: ordinary users' job paths are confined to their own workspace root; admins and service accounts may also use `REFINER_JOB_ALLOWED_ROOTS`.
+   - Environment: job runners and the commands they start get allowlisted environments (`REFINER_JOB_ENV_PASSTHROUGH`, `REFINER_COMMAND_ENV_PASSTHROUGH`), plus timeouts and resource limits (`SOLVER_COMMAND_*`).
+   - GitHub: the deployment `GITHUB_TOKEN` is never used for a repository an ordinary user names. Default and protected branches are never pushed, and pushes are fast-forward only (`REFINER_GITHUB_*`).
 
 ### OIDC authentication (optional)
 Refiner can use an OIDC provider for SSO. Configure via environment variables:
