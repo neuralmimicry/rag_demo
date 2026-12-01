@@ -84,6 +84,12 @@ from refiner.runtime.llm_access import (
     provider_base_url as _provider_base_url,
     user_can_use_shared_llm_credentials as _user_can_use_shared_llm_credentials,
 )
+from refiner.runtime.billing_outbox import (
+    KIND_PAYMENT_CAPTURE,
+    KIND_TOKEN_EVENT,
+    BillingOutbox,
+    new_request_id as _new_billing_request_id,
+)
 from refiner.runtime.env import set_process_non_dumpable
 from refiner.runtime.github_policy import (
     PURPOSE_DIRECT,
@@ -740,6 +746,15 @@ if CUSTOMERS_SERVICE:
     logger.info("customers integration enabled for Refiner via %s", CUSTOMERS_SERVICE.base_url)
 if BILLING_SERVICE:
     logger.info("billing integration enabled for Refiner via %s", BILLING_SERVICE.base_url)
+# Billing writes that fail are kept here and replayed (REFINER-G06).  The
+# directory lives on the job-data volume so every replica shares it.
+BILLING_OUTBOX = BillingOutbox(
+    os.getenv("REFINER_BILLING_OUTBOX_DIR") or os.path.join(JOB_ROOT, "billing_outbox"),
+    base_backoff_sec=float(os.getenv("REFINER_BILLING_OUTBOX_BACKOFF_SEC", "30")),
+    max_backoff_sec=float(os.getenv("REFINER_BILLING_OUTBOX_MAX_BACKOFF_SEC", "3600")),
+    claim_ttl_sec=float(os.getenv("REFINER_BILLING_OUTBOX_CLAIM_TTL_SEC", "600")),
+)
+BILLING_OUTBOX_REPLAY_SEC = max(0.0, float(os.getenv("REFINER_BILLING_OUTBOX_REPLAY_SEC", "30")))
 RAG_ALLOWED_ROOTS = [
     p for p in (os.getenv("REFINER_RAG_ALLOWED_ROOTS") or "").split(",") if p.strip()
 ]
@@ -1589,6 +1604,24 @@ if METRICS_ENABLED:
     JOB_ACTION_QUEUE_DEPTH = Gauge("refiner_job_action_queue_depth", "Job action queue depth")
     JOB_ACTION_INFLIGHT = Gauge("refiner_job_action_inflight", "Job action tasks currently running")
     UPTIME = Gauge("refiner_uptime_seconds", "Application uptime in seconds")
+    BILLING_OUTBOX_PENDING = Gauge(
+        "refiner_billing_outbox_pending",
+        "Billing events waiting to be replayed to the Billing service",
+    )
+    BILLING_OUTBOX_OLDEST_AGE = Gauge(
+        "refiner_billing_outbox_oldest_age_seconds",
+        "Age of the oldest Billing event waiting to be replayed",
+    )
+    BILLING_OUTBOX_ENQUEUED = Counter(
+        "refiner_billing_outbox_enqueued_total",
+        "Billing events queued for replay after a failed Billing call",
+        ["kind"],
+    )
+    BILLING_OUTBOX_REPLAYED = Counter(
+        "refiner_billing_outbox_replayed_total",
+        "Billing outbox replay attempts by outcome",
+        ["outcome"],
+    )
 
 
 CORS_ORIGINS = _env_list("REFINER_CORS_ORIGINS")
@@ -10120,6 +10153,111 @@ def _account_entries(scope: str, account_id: str, limit: int = 50) -> List[Dict[
     return ledger.list_entries(account_id, limit=limit_val)
 
 
+def _enqueue_billing_outbox(kind: str, request_id: str, args: Dict[str, Any], exc: BaseException) -> None:
+    """Keep a Billing write that failed so it is replayed later (REFINER-G06).
+
+    The event is still recorded in the local ledger by the caller, as before,
+    so the request that triggered it is not blocked; the outbox makes sure
+    Billing, the system of record, receives it too.
+    """
+    try:
+        queued = BILLING_OUTBOX.enqueue(kind, request_id, args, error=str(exc))
+    except Exception as outbox_exc:  # pragma: no cover - disk failure
+        logger.error(
+            "billing %s %s failed (%s) and could not be queued for replay: %s",
+            kind,
+            request_id,
+            exc,
+            outbox_exc,
+        )
+        return
+    logger.error(
+        "billing %s failed for request %s; %s for replay: %s",
+        kind,
+        request_id,
+        "queued" if queued else "already queued",
+        exc,
+    )
+    if queued and METRICS_ENABLED:
+        try:
+            BILLING_OUTBOX_ENQUEUED.labels(kind=kind).inc()
+        except Exception:
+            pass
+
+
+def _deliver_billing_outbox_item(kind: str, args: Dict[str, Any]) -> None:
+    """Send one queued event to Billing with its original request id."""
+    if not _billing_enabled():
+        raise RuntimeError("billing service is not configured")
+    meta = dict(args.get("meta") or {})
+    meta.pop("billing_pending_replay", None)
+    meta["billing_replay"] = True
+    if kind == KIND_TOKEN_EVENT:
+        _run_external_call(
+            "billing token event replay",
+            BILLING_SERVICE.apply_token,
+            str(args.get("scope") or "user"),
+            str(args.get("account_id") or ""),
+            entry_type=str(args.get("entry_type") or ""),
+            delta=int(args.get("delta") or 0),
+            request_id=str(args.get("request_id") or ""),
+            meta=meta,
+            timeout=_service_timeout_seconds(BILLING_SERVICE, default=10.0),
+        )
+        return
+    if kind == KIND_PAYMENT_CAPTURE:
+        _run_external_call(
+            "billing payment capture replay",
+            BILLING_SERVICE.capture_payment,
+            str(args.get("user") or ""),
+            tokens=int(args.get("tokens") or 0),
+            amount_minor=_safe_int(meta.get("amount_minor")),
+            currency=str(meta.get("currency") or "").strip() or None,
+            provider=str(meta.get("payment_provider") or meta.get("provider") or "").strip() or None,
+            payment_id=str(meta.get("payment_id") or meta.get("btc_txid") or "").strip() or None,
+            checkout_flow=str(meta.get("checkout_flow") or "").strip() or None,
+            request_id=str(args.get("request_id") or ""),
+            meta=meta,
+            timeout=_service_timeout_seconds(BILLING_SERVICE, default=10.0),
+        )
+        return
+    raise ValueError(f"unknown billing outbox event kind {kind!r}")
+
+
+def _replay_billing_outbox(limit: int = 100) -> Dict[str, int]:
+    """Replay due outbox events once; returns counts by outcome."""
+    result = BILLING_OUTBOX.replay(_deliver_billing_outbox_item, limit=limit)
+    if METRICS_ENABLED:
+        for outcome in ("delivered", "duplicate", "failed"):
+            if result.get(outcome):
+                try:
+                    BILLING_OUTBOX_REPLAYED.labels(outcome=outcome).inc(result[outcome])
+                except Exception:
+                    pass
+    if result.get("delivered") or result.get("duplicate") or result.get("failed"):
+        logger.info("billing outbox replay: %s", result)
+    return result
+
+
+def _billing_outbox_replay_loop() -> None:
+    """Background replayer; one per process, safe across replicas."""
+    while True:
+        time.sleep(BILLING_OUTBOX_REPLAY_SEC)
+        try:
+            if _billing_enabled():
+                _replay_billing_outbox()
+        except Exception as exc:  # pragma: no cover - keep the loop alive
+            logger.warning("billing outbox replay loop error: %s", exc)
+
+
+def _start_billing_outbox_replayer() -> Optional[threading.Thread]:
+    if not _billing_enabled() or BILLING_OUTBOX_REPLAY_SEC <= 0:
+        return None
+    thread = threading.Thread(target=_billing_outbox_replay_loop, name="billing-outbox-replay", daemon=True)
+    thread.start()
+    return thread
+
+
 def _record_token_event(
     scope: str,
     account_id: str,
@@ -10131,6 +10269,10 @@ def _record_token_event(
 ) -> Dict[str, Any]:
     meta_dict = dict(meta or {})
     if _billing_enabled():
+        # Billing is the system of record.  The request id is the idempotency
+        # key for the call and for any replay, so it must exist before the
+        # first attempt (REFINER-G06).
+        request_id = request_id or _new_billing_request_id("refiner-token")
         try:
             result = _run_external_call(
                 "billing token event",
@@ -10157,7 +10299,20 @@ def _record_token_event(
                 "shortfall": 0,
             }
         except Exception as exc:
-            logger.warning("billing token event failed for %s/%s: %s", scope, account_id, exc)
+            _enqueue_billing_outbox(
+                KIND_TOKEN_EVENT,
+                request_id,
+                {
+                    "scope": scope,
+                    "account_id": account_id,
+                    "entry_type": entry_type,
+                    "delta": int(delta),
+                    "request_id": request_id,
+                    "meta": dict(meta_dict),
+                },
+                exc,
+            )
+            meta_dict["billing_pending_replay"] = request_id
     if CENTRAL_STORE is not None:
         ledger = team_token_ledger if scope == "team" else token_ledger
         return ledger.record(account_id, entry_type, int(delta), meta_dict, request_id=request_id)
@@ -10199,6 +10354,7 @@ def _capture_payment_event(
 ) -> Dict[str, Any]:
     meta_dict = dict(meta or {})
     if _billing_enabled():
+        request_id = request_id or _new_billing_request_id("refiner-payment")
         try:
             result = _run_external_call(
                 "billing payment capture",
@@ -10228,7 +10384,13 @@ def _capture_payment_event(
                 "shortfall": 0,
             }
         except Exception as exc:
-            logger.warning("billing payment capture failed for %s: %s", user, exc)
+            _enqueue_billing_outbox(
+                KIND_PAYMENT_CAPTURE,
+                request_id,
+                {"user": user, "tokens": int(tokens), "request_id": request_id, "meta": dict(meta_dict)},
+                exc,
+            )
+            meta_dict["billing_pending_replay"] = request_id
     if CENTRAL_STORE is not None:
         return token_ledger.record(user, "topup", int(tokens), meta_dict, request_id=request_id)
     if _chain_enabled():
@@ -13087,6 +13249,7 @@ def _notify_portal_usage(job: "Job") -> None:
 # Reconciliation follows metadata restoration in the background. Waiting for
 # its queue lock here would block module import and the HTTP health endpoint.
 _JOB_RUNTIME_READY.set()
+BILLING_OUTBOX_REPLAYER = _start_billing_outbox_replayer()
 
 
 def _estimate_tokens_from_text(text: str) -> int:
@@ -14267,6 +14430,9 @@ def metrics() -> Response:
         JOB_ACTION_QUEUE_DEPTH.set(job_action_manager.queue_depth())
         JOB_ACTION_INFLIGHT.set(job_action_manager.inflight())
         UPTIME.set(time.time() - APP_START_TIME)
+        outbox_stats = BILLING_OUTBOX.stats()
+        BILLING_OUTBOX_PENDING.set(outbox_stats.get("pending", 0))
+        BILLING_OUTBOX_OLDEST_AGE.set(outbox_stats.get("oldest_age_seconds", 0.0))
 
         status_counts: Dict[str, int] = {}
         with manager.lock:
@@ -16634,6 +16800,7 @@ def admin_stats() -> Response:
             "active_users_count": len(active_users),
             "active_window_sec": ACTIVE_WINDOW_SEC,
             "total_users": total_users,
+            "billing_outbox": BILLING_OUTBOX.stats(),
             "workers": len(manager.workers),
             "job_queue": job_queue,
             "job_action_workers": len(job_action_manager.workers),
