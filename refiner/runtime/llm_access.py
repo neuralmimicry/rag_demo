@@ -10,6 +10,8 @@ from refiner.runtime.env import (
     LLM_CREDENTIAL_ENV_KEYS,
     LLM_PROCESS_DEFAULT_ENV_KEYS,
     apply_managed_ollama_defaults,
+    filter_job_runner_env,
+    is_reserved_job_secret_name,
     strip_llm_credential_env,
 )
 from refiner.runtime.settings import llm_provider_access_from_settings
@@ -282,20 +284,51 @@ def build_job_runtime_env(
     use_default_secrets: bool = True,
     job_secrets: Any = None,
 ) -> Dict[str, str]:
-    process_source = dict(process_env or os.environ)
-    base_secret_env = dict(secret_env or {}) if use_default_secrets else {}
-    explicit_job_secret_env = _job_secrets_env(job_secrets)
+    """Build the environment for one job runner process (REFINER-G02).
+
+    The result is an explicit allowlist, never a copy of the server
+    environment:
+
+    * the server names listed in :data:`refiner.runtime.env.JOB_RUNNER_ENV_NAMES`
+      and :data:`~refiner.runtime.env.JOB_RUNNER_ENV_PREFIXES` (runner
+      configuration plus the Gail, LLM, Atlassian and search credentials the
+      runner itself calls with).  Session secrets, database credentials, the
+      deployment GitHub token and the Customers, Billing, nmchain, Conductor
+      and managed-IDE service tokens are not on it;
+    * the owner's own Credentials Vault entries and per-job secrets, except
+      reserved names (``PATH``, ``LD_*``, ``PYTHON*``, ``REFINER_*`` and the
+      other names in ``RESERVED_JOB_SECRET_NAMES``) that would change what the
+      runner executes, where it sends credentials or how usage is billed;
+    * the LLM credentials the owner may use under the billing rules below.
+
+    ``REFINER_JOB_USER_SECRET_NAMES`` lists the user-supplied names so the
+    runner can tell them apart from platform credentials.  The caller adds the
+    per-job ``HOME``, ``TMPDIR`` and command-sandbox settings.
+    """
+    process_source = dict(process_env if process_env is not None else os.environ)
+    base_secret_env = {
+        str(key): value
+        for key, value in dict(secret_env or {}).items()
+        if not is_reserved_job_secret_name(str(key))
+    } if use_default_secrets else {}
+    explicit_job_secret_env = {
+        key: value
+        for key, value in _job_secrets_env(job_secrets).items()
+        if not is_reserved_job_secret_name(key)
+    }
     combined_secret_env = dict(base_secret_env)
     combined_secret_env.update(explicit_job_secret_env)
 
-    env = dict(process_source)
+    env = filter_job_runner_env(process_source)
     strip_llm_credential_env(env)
+    user_secret_names = set()
 
     for key, value in base_secret_env.items():
         if key in LLM_CREDENTIAL_ENV_KEYS:
             continue
         if value is not None:
             env[str(key)] = str(value)
+            user_secret_names.add(str(key))
 
     effective_llm_env = build_effective_llm_env_for_user(
         combined_secret_env,
@@ -330,6 +363,8 @@ def build_job_runtime_env(
             if not metadata or str(metadata.get("credential_source") or "").strip().lower() != "user_key":
                 continue
         env[key] = value
+        user_secret_names.add(key)
 
     env["REFINER_LLM_PROVIDER_BILLING"] = serialize_provider_billing_map(billing)
+    env["REFINER_JOB_USER_SECRET_NAMES"] = ",".join(sorted(user_secret_names))
     return env

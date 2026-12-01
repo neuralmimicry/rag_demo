@@ -296,8 +296,8 @@
           </div>
           <div class="source-panel" data-source-group="project" data-source="local">
             <div class="field">
-              <label for="projectRoot" class="has-tip" data-tooltip="Absolute path to an existing project. Required if you want the solver to work on an existing codebase.">Project Root (optional)</label>
-              <input id="projectRoot" type="text" placeholder="/path/to/project">
+              <label for="projectRoot" class="has-tip" data-tooltip="Path to an existing project, relative to your own workspace. Absolute server paths are refused; administrators may use absolute paths inside the configured job roots.">Project Root (optional)</label>
+              <input id="projectRoot" type="text" placeholder="my-project">
             </div>
             <div class="field inline">
               <label class="check">
@@ -456,8 +456,8 @@
                 </div>
               </div>
               <div class="field requirements-path">
-                <label for="requirementsPath" class="has-tip" data-tooltip="Path to an existing requirements file. If provided, it takes precedence over the text box.">Requirements Path (optional)</label>
-                <input id="requirementsPath" type="text" placeholder="/path/to/requirements.md">
+                <label for="requirementsPath" class="has-tip" data-tooltip="Path to an existing requirements file, relative to your own workspace. If provided, it takes precedence over the text box.">Requirements Path (optional)</label>
+                <input id="requirementsPath" type="text" placeholder="my-project/requirements.md">
                 <p class="subtitle">Use a file path when requirements already live in the repo. Otherwise, the text box above is used.</p>
               </div>
             </div>
@@ -476,8 +476,8 @@
             <textarea id="topicSource" rows="4" placeholder="Paste topic and requirements, or a URL"></textarea>
           </div>
           <div class="field">
-            <label for="topicOutput" class="has-tip" data-tooltip="Optional path to write the researched document. Defaults to job_data/{job}/researched_document.md.">Output Path (optional)</label>
-            <input id="topicOutput" type="text" placeholder="job_data/your_job/researched_document.md">
+            <label for="topicOutput" class="has-tip" data-tooltip="Optional file name for the researched document, relative to the job folder. Defaults to researched_document.md.">Output Path (optional)</label>
+            <input id="topicOutput" type="text" placeholder="researched_document.md">
           </div>
         </div>
 
@@ -541,12 +541,12 @@
           </div>
           <div class="source-panel" data-source-group="delivery" data-source="local">
           <div class="field">
-            <label for="deliveryProjectRoot" class="has-tip" data-tooltip="Project root for pipeline stages. Must exist on disk.">Project Root</label>
-            <input id="deliveryProjectRoot" type="text" placeholder="/path/to/project">
+            <label for="deliveryProjectRoot" class="has-tip" data-tooltip="Project root for pipeline stages, relative to your own workspace. Must exist.">Project Root</label>
+            <input id="deliveryProjectRoot" type="text" placeholder="my-project">
           </div>
           <div class="field">
-            <label for="deliveryConfig" class="has-tip" data-tooltip="Optional path to delivery_pipeline.json. Defaults to project root or bundled config.">Delivery Config (optional)</label>
-            <input id="deliveryConfig" type="text" placeholder="/path/to/delivery_pipeline.json">
+            <label for="deliveryConfig" class="has-tip" data-tooltip="Optional path to delivery_pipeline.json, relative to your own workspace (or default for the bundled config). Defaults to project root or bundled config.">Delivery Config (optional)</label>
+            <input id="deliveryConfig" type="text" placeholder="my-project/delivery_pipeline.json">
           </div>
           </div>
           <div class="source-panel" data-source-group="delivery" data-source="github" hidden>
@@ -661,7 +661,7 @@
             </div>
 
             <div class="field">
-              <label for="extraArgs" class="has-tip" data-tooltip="Raw CLI arguments passed to the refiner.run_refiner workflow router. Use this for anything not covered above.">Extra CLI Args (optional)</label>
+              <label for="extraArgs" class="has-tip" data-tooltip="Extra CLI arguments for the refiner.run_refiner workflow router. Non-admin accounts may use only flags that take no path, for example --llm-timeout, --post-comments or --dry-run.">Extra CLI Args (optional)</label>
               <input id="extraArgs" type="text" placeholder="--llm-timeout 120 --post-comments">
             </div>
 
