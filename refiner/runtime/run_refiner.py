@@ -255,7 +255,7 @@ def _resolve_llm_selection(
             return (
                 normalized_provider,
                 requested_model,
-                requested_base_url,
+                _requested_base_url_for(normalized_provider, requested_base_url),
                 credential,
                 None,
             )
@@ -277,6 +277,19 @@ def _resolve_llm_selection(
             return selection
 
     return None, None, None, None, matched_cfg
+
+
+def _requested_base_url_for(provider: Optional[str], requested_base_url: Optional[str]) -> Optional[str]:
+    """Apply ``--ollama-base-url`` to Ollama selections only.
+
+    The flag comes from the job payload (``ollama_base_url``), that is from
+    the user.  Ollama takes no credential; every other provider here is sent
+    an API key, possibly the platform's, so a user-chosen URL must never
+    become its endpoint.  Those providers keep their configured endpoint.
+    """
+    if _normalize_llm_provider(provider) == "ollama":
+        return requested_base_url
+    return None
 
 
 def _normalize_llm_provider(provider: Optional[str]) -> Optional[str]:
@@ -314,7 +327,7 @@ def _selection_from_llm_config(
     return (
         provider_type,
         model_override or config.get("model"),
-        base_url_override or config.get("base_url"),
+        _requested_base_url_for(provider_type, base_url_override) or config.get("base_url"),
         credential,
         config,
     )
