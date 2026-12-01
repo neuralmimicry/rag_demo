@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
 import re
 import sys
@@ -108,15 +109,46 @@ def strip_llm_credential_env(
     return env
 
 
+#: Endpoints of providers that are sent a credential, keyed by provider.  A
+#: user's secret of the same name is honoured only when it names an endpoint
+#: the operator configured (see is_trusted_llm_endpoint), because the
+#: provider's API key, possibly the platform's, follows it.
+#: ``OLLAMA_BASE_URL`` is not here: Ollama takes no credential, and users may
+#: point Refiner at their own Ollama (see apply_managed_ollama_defaults).
+SERVER_OWNED_LLM_ENDPOINT_ENV_KEYS = {"openai": "OPENAI_BASE_URL", "nvidia": "NVIDIA_BASE_URL"}
+
+
+def drop_user_llm_endpoints(
+    env: MutableMapping[str, str],
+    *,
+    process_env: Optional[Mapping[str, str]] = None,
+) -> MutableMapping[str, str]:
+    """Remove user-supplied endpoints of credentialed providers from ``env``.
+
+    A value is kept only when it is already an operator-configured endpoint
+    for that provider (for example the NVIDIA default).
+    """
+    for provider, key in SERVER_OWNED_LLM_ENDPOINT_ENV_KEYS.items():
+        value = env.get(key)
+        if value is not None and not is_trusted_llm_endpoint(provider, value, process_env=process_env):
+            env.pop(key, None)
+    return env
+
+
 def build_effective_llm_env(
     secret_env: Optional[Mapping[str, str]] = None,
     *,
     process_env: Optional[Mapping[str, str]] = None,
     allow_process_credentials: bool = True,
 ) -> dict[str, str]:
-    """Compose the effective LLM env visible to Refiner request-time workflows."""
+    """Compose the effective LLM env visible to Refiner request-time workflows.
+
+    ``secret_env`` is the user's Credentials Vault.  Endpoints of providers
+    that take a credential (SERVER_OWNED_LLM_ENDPOINT_ENV_KEYS) always come
+    from ``process_env``, never from the user.
+    """
     source = process_env or os.environ
-    env = dict(secret_env or {})
+    env = drop_user_llm_endpoints(dict(secret_env or {}), process_env=source)
     apply_managed_ollama_defaults(env, process_env=source)
     for key in ("NVIDIA_BASE_URL", "NVIDIA_MODEL", "NVIDIA_DEFAULT_MODEL"):
         if not str(env.get(key) or "").strip():
@@ -269,51 +301,75 @@ JOB_RUNNER_ENV_DENY = frozenset(
 )
 _JOB_RUNNER_DENY_RE = re.compile(r"(DATABASE_URL|_DSN$|PRIVATE_KEY|_DB_PASSWORD$)", re.IGNORECASE)
 
-#: Names a user's own secrets (Credentials Vault or per-job secrets) must not
-#: set in the runner, because they change what code the runner executes,
-#: where it sends its credentials, or how its usage is billed.
-RESERVED_JOB_SECRET_NAMES = frozenset(
-    {
-        "PATH",
-        "HOME",
-        "TMPDIR",
-        "TMP",
-        "TEMP",
-        "SHELL",
-        "ENV",
-        "BASH_ENV",
-        "IFS",
-        "NODE_OPTIONS",
-        "PERL5OPT",
-        "PERL5LIB",
-        "RUBYOPT",
-        "JAVA_TOOL_OPTIONS",
-        "_JAVA_OPTIONS",
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "NO_PROXY",
-        "SSL_CERT_FILE",
-        "SSL_CERT_DIR",
-        "REQUESTS_CA_BUNDLE",
-        "CURL_CA_BUNDLE",
-        "NODE_EXTRA_CA_CERTS",
-        "CODEX_BIN",
-        "CODEX_INSTALL_COMMAND",
-        "CODEX_AUTO_INSTALL",
-        "CODEX_HOME",
-        "OPENCODE_BIN",
-        "OPENCODE_INSTALL_COMMAND",
-        "OPENCODE_AUTO_INSTALL",
-        "OPENCODE_COMMAND_TEMPLATE",
-        "OPENCODE_SERVER_URL",
-        "OPENCODE_SERVER_USERNAME",
-        "OPENCODE_SERVER_PASSWORD",
-        "OLLAMA_BASE_URL",
-        "NVIDIA_BASE_URL",
+# ---------------------------------------------------------------------------
+# User-supplied secrets in the job runner (REFINER-G02 follow-up)
+# ---------------------------------------------------------------------------
+#
+# The owner's Credentials Vault entries and per-job secrets used to be copied
+# into the runner environment under their own names, minus a list of reserved
+# names.  A deny-list cannot name every variable that changes where the runner
+# sends the Gail token or another platform credential.  For example glibc
+# reads ``LOCALDOMAIN``, ``RES_OPTIONS`` and ``HOSTALIASES``: with
+# ``LOCALDOMAIN=attacker.example`` the Gail service name
+# ``gail.gail.svc.cluster.local`` (fewer dots than the cluster's ``ndots:5``)
+# is first looked up as ``gail.gail.svc.cluster.local.attacker.example``, and
+# the runner sends its Gail bearer token to whatever address that returns.
+# ``OPENAI_BASE_URL`` (read by the OpenAI client), ``ROVO_API_URL`` (sent the
+# platform ``ROVO_BEARER_TOKEN``), ``OPENSSL_CONF`` and ``XDG_CONFIG_HOME``
+# were also accepted.
+#
+# The rule is now an allow-list:
+#
+# * A user value is set under its own name only when the name is in
+#   USER_JOB_ENV_NAMES or matches _USER_JOB_ENV_PATTERN.  These are the
+#   user's own credentials for endpoints the server configures, and model
+#   choices.  No endpoint, resolver, TLS, proxy, interpreter or tool setting
+#   is on the list, so a user value can never steer where a platform
+#   credential goes.  LLM credentials on the list still follow the provider
+#   billing rules in ``refiner.runtime.llm_access``.
+# * Every user secret is also exported under the inert name
+#   ``REFINER_USER_SECRET__<NAME>`` (see user_secret_env_name()), which no
+#   library or tool reads.  Delivery configs resolve ``auth_token_env`` and
+#   ``token_env`` through job_user_secret(), so inside a job they can only
+#   name the user's own secrets, never a platform credential.
+
+#: Names a user's own secrets may set, under their own names, in the runner.
+USER_JOB_ENV_NAMES = frozenset(
+    set(LLM_CREDENTIAL_ENV_KEYS)
+    | {
+        # Model choices: no endpoint and no credential.
+        "OPENAI_MODEL",
+        "OPENAI_DEFAULT_MODEL",
+        "NVIDIA_MODEL",
+        "NVIDIA_DEFAULT_MODEL",
+        "GEMINI_MODEL",
+        "GEMINI_DEFAULT_MODEL",
+        "OLLAMA_MODEL",
+        "OLLAMA_DEFAULT_MODEL",
+        # Atlassian credentials; the Jira/Confluence URL comes from config.json.
+        "JIRA_USERNAME",
+        "JIRA_PASSWORD",
+        # The user's own Codex key (the Codex CLI's endpoint is server-owned).
+        "CODEX_API_KEY",
+        # The user's own GitHub token.
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "GITHUB_PAT",
+        # Search credentials; the search endpoints are fixed in code.
+        "BRAVE_API_KEY",
+        "BRAVE_SEARCH_API_KEY",
+        "TAVILY_API_KEY",
+        "GOOGLE_CSE_ID",
     }
 )
-RESERVED_JOB_SECRET_PREFIXES = ("REFINER_", "GAIL_", "PYTHON", "LD_", "DYLD_", "GIT_", "SOLVER_")
+#: Per-instance Jira credentials (``JIRA_USERNAME_<INSTANCE>``).
+_USER_JOB_ENV_PATTERN = re.compile(r"^JIRA_(USERNAME|PASSWORD)_[A-Z0-9_]+$")
+
+#: Prefix of the inert names that carry every user secret into a job.
+USER_SECRET_ENV_PREFIX = "REFINER_USER_SECRET__"
+#: Set by the server on every job runner; lists the user's secret names.
+JOB_USER_SECRET_NAMES_ENV = "REFINER_JOB_USER_SECRET_NAMES"
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 
 
 def _passthrough_patterns(process_env: Mapping[str, str]) -> tuple:
@@ -351,15 +407,177 @@ def filter_job_runner_env(process_env: Optional[Mapping[str, str]] = None) -> di
     }
 
 
-def is_reserved_job_secret_name(name: str) -> bool:
-    """True when a user-supplied secret may not set ``name`` in a job."""
+def is_valid_secret_env_name(name: str) -> bool:
+    """True when ``name`` is a usable environment variable name for a secret."""
+    return bool(_ENV_NAME_RE.match(str(name or "")))
+
+
+def is_user_job_env_name(name: str) -> bool:
+    """True when a user-supplied secret may set ``name`` itself in a job.
+
+    This is an allow-list: everything not named here reaches the job only as
+    ``REFINER_USER_SECRET__<NAME>``.  Names are case-sensitive, as they are
+    for the programs that read them.
+    """
+    cleaned = str(name or "")
+    return cleaned in USER_JOB_ENV_NAMES or bool(_USER_JOB_ENV_PATTERN.match(cleaned))
+
+
+def user_secret_env_name(name: str) -> str:
+    """The inert variable name that carries the user secret ``name``."""
+    return f"{USER_SECRET_ENV_PREFIX}{name}"
+
+
+def in_refiner_job(env: Optional[Mapping[str, str]] = None) -> bool:
+    """True inside a job runner started by the Refiner web server."""
+    source = env if env is not None else os.environ
+    return source.get(JOB_USER_SECRET_NAMES_ENV) is not None
+
+
+def job_user_secret(name: str, env: Optional[Mapping[str, str]] = None) -> Optional[str]:
+    """Resolve a secret that user-controlled configuration names.
+
+    Inside a Refiner job only the owner's own secrets are visible here, from
+    ``REFINER_USER_SECRET__<NAME>``: a delivery config cannot name the Gail
+    token or any other credential the runner holds.  Outside a job (local
+    CLI use) this is a plain environment lookup.
+    """
+    source = env if env is not None else os.environ
     cleaned = str(name or "").strip()
     if not cleaned:
-        return True
-    upper = cleaned.upper()
-    if upper in RESERVED_JOB_SECRET_NAMES or cleaned in RESERVED_JOB_SECRET_NAMES:
-        return True
-    return upper.startswith(RESERVED_JOB_SECRET_PREFIXES)
+        return None
+    if in_refiner_job(source):
+        value = source.get(user_secret_env_name(cleaned))
+    else:
+        value = source.get(cleaned)
+    value = str(value or "").strip()
+    return value or None
+
+
+# ---------------------------------------------------------------------------
+# Trusted LLM endpoints
+# ---------------------------------------------------------------------------
+#
+# A ``base_url`` can come from user input: a job's ``ollama_base_url``, a
+# delivery config's ``solver.ollama_base_url`` or a user's
+# ``OLLAMA_BASE_URL``/``NVIDIA_BASE_URL`` secret.  Refiner passes one
+# ``base_url`` to every provider in a workflow, and the OpenAI-compatible
+# client falls back to the server's API key when it is given none, so a
+# user's URL could receive a platform credential.  Refiner therefore only
+# pairs a credential with an endpoint the operator configured: the built-in
+# default, the server's ``<PROVIDER>_BASE_URL`` and ``llm_providers[].base_url``
+# in config.json.
+
+#: Built-in endpoints of the providers that take a credential.
+DEFAULT_LLM_PROVIDER_ENDPOINTS = {
+    "openai": "https://api.openai.com/v1",
+    "nvidia": "https://integrate.api.nvidia.com/v1",
+}
+#: Server variables that name a provider's endpoint.
+PROVIDER_ENDPOINT_ENV_KEYS = {
+    "openai": "OPENAI_BASE_URL",
+    "nvidia": "NVIDIA_BASE_URL",
+    "ollama": "OLLAMA_BASE_URL",
+}
+_PROVIDER_ALIASES = {
+    "gpt": "openai",
+    "chatgpt": "openai",
+    "google": "gemini",
+    "nim": "nvidia",
+    "nvidia_nim": "nvidia",
+}
+_REPO_CONFIG_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+    "config.json",
+)
+
+
+def _provider_type(provider: Optional[str]) -> str:
+    cleaned = str(provider or "").strip().lower()
+    return _PROVIDER_ALIASES.get(cleaned, cleaned)
+
+
+def normalize_endpoint(raw: Optional[str]) -> str:
+    """Canonical ``scheme://host[:port]/path`` form, or ``""`` when unusable."""
+    value = str(raw or "").strip()
+    if not value:
+        return ""
+    try:
+        parsed = urlparse(value if "://" in value else f"http://{value}")
+        port = parsed.port
+    except ValueError:
+        return ""
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return ""
+    if parsed.username or parsed.password:
+        return ""
+    host = parsed.hostname.lower()
+    if ":" in host:
+        host = f"[{host}]"
+    netloc = host if port is None else f"{host}:{port}"
+    path = parsed.path.rstrip("/")
+    return f"{parsed.scheme.lower()}://{netloc}{path}"
+
+
+def _configured_endpoints(provider: str, config_path: Optional[str], process_env: Mapping[str, str]) -> set:
+    paths = {config_path or process_env.get("REFINER_CONFIG_PATH") or "config.json", _REPO_CONFIG_PATH}
+    endpoints = set()
+    for path in paths:
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except Exception:
+            continue
+        entries = data.get("llm_providers") if isinstance(data, dict) else None
+        for entry in entries if isinstance(entries, list) else []:
+            if not isinstance(entry, dict):
+                continue
+            entry_type = _provider_type(entry.get("type") or entry.get("provider") or entry.get("name"))
+            if entry_type == provider:
+                normalized = normalize_endpoint(entry.get("base_url"))
+                if normalized:
+                    endpoints.add(normalized)
+    return endpoints
+
+
+def trusted_llm_endpoints(
+    provider: Optional[str],
+    *,
+    process_env: Optional[Mapping[str, str]] = None,
+    config_path: Optional[str] = None,
+) -> set:
+    """Endpoints the operator configured for ``provider`` (normalised)."""
+    source = process_env if process_env is not None else os.environ
+    provider_type = _provider_type(provider)
+    endpoints = set()
+    default = DEFAULT_LLM_PROVIDER_ENDPOINTS.get(provider_type)
+    if default:
+        endpoints.add(normalize_endpoint(default))
+    env_key = PROVIDER_ENDPOINT_ENV_KEYS.get(provider_type)
+    if env_key:
+        configured = normalize_endpoint(source.get(env_key))
+        if configured:
+            endpoints.add(configured)
+    endpoints |= _configured_endpoints(provider_type, config_path, source)
+    endpoints.discard("")
+    return endpoints
+
+
+def is_trusted_llm_endpoint(
+    provider: Optional[str],
+    base_url: Optional[str],
+    *,
+    process_env: Optional[Mapping[str, str]] = None,
+    config_path: Optional[str] = None,
+) -> bool:
+    """True when ``base_url`` is an endpoint the operator configured for ``provider``.
+
+    Only such an endpoint may be sent a credential the server holds.
+    """
+    normalized = normalize_endpoint(base_url)
+    if not normalized:
+        return False
+    return normalized in trusted_llm_endpoints(provider, process_env=process_env, config_path=config_path)
 
 
 _PR_SET_DUMPABLE = 4

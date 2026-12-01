@@ -212,7 +212,7 @@ def test_build_job_runtime_env_rejects_unacknowledged_job_secret_provider_keys(m
     )
 
     assert "OPENAI_API_KEY" not in env
-    assert env["CUSTOM_SECRET"] == "present"
+    assert env["REFINER_USER_SECRET__CUSTOM_SECRET"] == "present"
     assert env["OLLAMA_BASE_URL"] == "http://ollama.neuralmimicry.ai"
 
 

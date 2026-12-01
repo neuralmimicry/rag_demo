@@ -92,12 +92,9 @@ environment. It gets only the following:
   search keys and others. Names that look like database URLs, DSNs or private
   keys are dropped even when a prefix matches. So are `REFINER_SECRET_KEY` and
   `GOOGLE_APPLICATION_CREDENTIALS`.
-- **The owner's own Credentials Vault entries and per-job secrets.** Reserved
-  names are excluded. These include `PATH`, `HOME`, `LD_*`, `PYTHON*`,
-  `REFINER_*`, `GAIL_*`, `SOLVER_*`, `GIT_*`, the proxy and CA variables,
-  `NODE_OPTIONS`, and the `CODEX_*`/`OPENCODE_*` binary and install-command
-  settings. Any of these could change what the runner executes, where it
-  sends its credentials, or how usage is billed.
+- **The owner's own Credentials Vault entries and per-job secrets**, by an
+  allow-list (`USER_JOB_ENV_NAMES` in `refiner/runtime/env.py`). See
+  [User secrets in jobs](#user-secrets-in-jobs).
 - **The LLM credentials the billing rules allow**, as before.
 - **Per-job settings.** `TMPDIR` is set to `workspaces/<job id>/.refiner-tmp`.
   The runner also gets `REFINER_JOB_HOME`, `REFINER_JOB_TMPDIR`,
@@ -107,6 +104,59 @@ environment. It gets only the following:
 Nothing else reaches the runner. In particular it does not get the session
 secret, the auth database credentials, the deployment `GITHUB_TOKEN`, or the
 Customers, Billing, nmchain, Conductor, bootstrap and managed-IDE tokens.
+
+### User secrets in jobs
+
+The runner holds platform credentials, such as the Gail token, so a user's
+value must never decide where it connects. A deny-list of reserved names
+could not guarantee that. For example, glibc reads `LOCALDOMAIN`,
+`RES_OPTIONS` and `HOSTALIASES`. With `LOCALDOMAIN=attacker.example`, the
+Gail service name `gail.gail.svc.cluster.local` has fewer dots than the
+cluster's `ndots:5`, so it is first looked up as
+`gail.gail.svc.cluster.local.attacker.example`, and the runner would send its
+Gail bearer token to that address. `OPENAI_BASE_URL`, `ROVO_API_URL`,
+`OPENSSL_CONF` and `XDG_CONFIG_HOME` were accepted too.
+
+User secrets now follow an allow-list:
+
+- **Under their own names**, only these: the LLM keys (`OPENAI_API_KEY`,
+  `NVIDIA_API_KEY`, `GEMINI_API_KEY` and the other Google keys, still subject
+  to the billing rules), `CODEX_API_KEY`, `JIRA_USERNAME`, `JIRA_PASSWORD`
+  and their per-instance `JIRA_USERNAME_<INSTANCE>`/`JIRA_PASSWORD_<INSTANCE>`
+  forms, `GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_PAT`, the Brave and Tavily
+  search keys, `GOOGLE_CSE_ID`, and the `*_MODEL`/`*_DEFAULT_MODEL` choices
+  for OpenAI, NVIDIA, Gemini and Ollama. These are your own credentials for
+  endpoints the server configures. No endpoint, resolver, TLS, proxy,
+  interpreter or tool setting is on the list.
+- **Every user secret**, allowed or not, is also available as
+  `REFINER_USER_SECRET__<NAME>`. No library or tool reads these names.
+  Delivery configs resolve names through them (see below).
+- Secret names must match `[A-Za-z_][A-Za-z0-9_]{0,63}`. Other per-job
+  secret names are dropped.
+
+Endpoints are server-owned. A user's `OLLAMA_BASE_URL` or `NVIDIA_BASE_URL`
+secret never reaches a job's environment. Coding-agent CLIs and project commands get none of the
+`REFINER_USER_SECRET__*` names.
+
+### User-supplied endpoints and platform keys
+
+Refiner passes one `base_url` to every provider in a workflow. That URL can
+come from the user: a job's `ollama_base_url`, a delivery config's
+`solver.ollama_base_url`, or a Credentials Vault `OLLAMA_BASE_URL`. The
+OpenAI-compatible client sends an API key with every request and falls back
+to the server's key, so Refiner now pairs a credential only with an endpoint
+the operator configured. That means the provider default, the server's
+`<PROVIDER>_BASE_URL`, or a `llm_providers[].base_url` in `config.json`:
+
+- `ollama_base_url` (`--ollama-base-url`) applies to Ollama selections only.
+- The NVIDIA client ignores a `base_url` that is not configured and keeps
+  its configured endpoint.
+- A user's `NVIDIA_BASE_URL`/`OPENAI_BASE_URL` secret is ignored at request
+  time unless it names a configured endpoint. `OLLAMA_BASE_URL` is still
+  honoured, because Ollama takes no credential.
+- With Gail enabled, a request whose `base_url` is not configured carries no
+  Refiner-held API key or access token. Gail applies its own endpoint
+  policy too (`security.allowed_request_endpoints`).
 
 ### Project commands
 
@@ -139,7 +189,24 @@ Each command also runs under these limits:
 Coding-agent CLIs (Codex, OpenCode) keep the runner's `HOME` and the one LLM
 key they need. They lose the Gail, Atlassian, search and `REFINER_*` settings.
 
-A delivery config's MCP `auth_token_env` may name only the job's own secrets.
+A delivery config comes from the user's repository, and the same config
+chooses the MCP `base_url` and the GitHub Actions `api_base_url`. Inside a
+job:
+
+- MCP `auth_token_env` resolves only the job's own secrets
+  (`REFINER_USER_SECRET__<NAME>`), never a credential the runner holds.
+- GitHub Actions `token_env`/`token_env_fallbacks` try the job's own secrets
+  first. A server-held token is used only when `api_base_url` is a trusted
+  GitHub API: the default `https://api.github.com`, or the server's
+  `GITHUB_API_URL` (GitHub Enterprise). The match is on scheme, host, port and
+  path, and the URL must have no user info, query or fragment. Even then the
+  token must come from a GitHub token variable (`GITHUB_*`, `GH_*` or
+  `X_GITHUB_*`). For any other endpoint the gate queries without a token.
+- The deployment `GITHUB_TOKEN` is not on the runner allowlist (see above).
+  For the gate to use it in jobs, an operator must pass it through with
+  `REFINER_JOB_ENV_PASSTHROUGH=GITHUB_TOKEN`, and accept that every job
+  runner then holds it. Otherwise the gate uses the user's own GitHub token,
+  or no token.
 
 ### Non-dumpable processes
 
@@ -196,6 +263,7 @@ Pushes are fast-forward only. There are two exceptions:
 |---|---|---|
 | `REFINER_JOB_ALLOWED_ROOTS` | empty | Extra absolute roots (comma or `:` separated) that admin and service jobs may name |
 | `REFINER_JOB_ENV_PASSTHROUGH` | empty | Extra server variables for the job runner: names, or `PREFIX_*` |
+| `GITHUB_API_URL` | empty | GitHub Enterprise API base that the delivery GitHub Actions gate may send a server-held GitHub token to, besides `https://api.github.com`. It needs `REFINER_JOB_ENV_PASSTHROUGH` to reach jobs. |
 | `REFINER_COMMAND_ENV_PASSTHROUGH` | empty | Extra variables for project commands. Use it for non-secret toolchain settings only. |
 | `REFINER_JOB_PATH` | interpreter dir + `/usr/local/{cargo/,}bin`, `/usr/{s,}bin`, `/{s,}bin` | `PATH` for project commands |
 | `REFINER_PROCESS_NON_DUMPABLE` | `1` for the server and job runners | Set to `0` to allow core dumps and same-user `ptrace` (debugging only) |

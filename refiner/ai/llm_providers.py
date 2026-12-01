@@ -42,6 +42,7 @@ import re
 import threading
 
 from refiner.refiner_ai_model_inventory import resolve_ollama_model_for_request
+from refiner.runtime.env import is_trusted_llm_endpoint
 
 logger = logging.getLogger(__name__)
 
@@ -2681,6 +2682,28 @@ class OllamaProvider(LLMProvider):
         return super().get_context_window()
 
 
+def _configured_endpoint_only(provider: str, base_url: Optional[str]) -> Optional[str]:
+    """Return ``base_url`` only when the operator configured it for ``provider``.
+
+    Callers pass one ``base_url`` to every provider in a workflow, and it can
+    come from the user (a job's ``ollama_base_url``, a delivery config's
+    ``solver.ollama_base_url``).  The OpenAI-compatible client sends an API
+    key with every request and falls back to the server's
+    ``<PROVIDER>_API_KEY``, so an unconfigured URL is dropped and the
+    provider keeps its configured endpoint.  See
+    :func:`refiner.runtime.env.is_trusted_llm_endpoint`.
+    """
+    if not base_url:
+        return None
+    if is_trusted_llm_endpoint(provider, base_url):
+        return base_url
+    logger.warning(
+        "Ignoring base_url for %s: it is not a configured endpoint, and the provider sends an API key",
+        provider,
+    )
+    return None
+
+
 def get_provider(name: Optional[str], model: Optional[str] = None, base_url: Optional[str] = None, inter_request_gap: float = 0.0, **kwargs) -> Optional[LLMProvider]:
     if not name:
         return None
@@ -2707,7 +2730,7 @@ def get_provider(name: Optional[str], model: Optional[str] = None, base_url: Opt
         return OpenAIProvider(
             model=model,
             inter_request_gap=inter_request_gap,
-            base_url=base_url,
+            base_url=_configured_endpoint_only("nvidia", base_url),
             provider_name="nvidia",
             api_key_env="NVIDIA_API_KEY",
             model_env="NVIDIA_MODEL",

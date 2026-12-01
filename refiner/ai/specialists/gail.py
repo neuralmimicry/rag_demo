@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 import requests
 
+from refiner.runtime.env import is_trusted_llm_endpoint
 from refiner.llm_providers import (
     LLMError,
     LLMProvider,
@@ -306,6 +307,16 @@ class GailProvider(LLMProvider):
         self.fallback_model = str(fallback_model or "").strip() or None
         self.fallback_api_key = str(fallback_api_key or "").strip() or None
         self.fallback_access_token = str(fallback_access_token or "").strip() or None
+        if self.gail_source_base_url and not is_trusted_llm_endpoint(
+            self.preferred_provider or self.gail_source_provider,
+            self.gail_source_base_url,
+        ):
+            # The endpoint was not configured by the operator, so it may have
+            # come from the user (a job's ollama_base_url, a delivery config).
+            # Never send it Refiner-held credentials: Gail would otherwise be
+            # asked to call it with the platform's key.  Gail applies its own
+            # endpoint policy on top (security.allowed_request_endpoints).
+            self._drop_request_credentials()
         self.include_configured = include_configured
         self.selection_mode = str(selection_mode or "").strip().lower() or None
         self.max_candidates = max_candidates
@@ -316,6 +327,15 @@ class GailProvider(LLMProvider):
         )
         self.model = self.gail_source_model or "gail"
         self.gail_passthrough = True
+
+    def _drop_request_credentials(self) -> None:
+        """Remove every API key and access token this provider would send."""
+        self.gail_source_api_key = None
+        self.gail_source_access_token = None
+        self.preferred_api_key = None
+        self.preferred_access_token = None
+        self.fallback_api_key = None
+        self.fallback_access_token = None
 
     def _predict_impl(
         self,

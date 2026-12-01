@@ -92,12 +92,14 @@ def test_user_secrets_cannot_hijack_the_runner():
     )
     assert env["PATH"] == RUNNER_NEEDS["PATH"]
     for name in hostile:
-        if name != "CUSTOM_SECRET":
-            assert env.get(name) != hostile[name], name
+        assert env.get(name) != hostile[name], name
     assert "BASH_ENV" not in env
-    assert env["CUSTOM_SECRET"] == "mine"
-    assert env["MY_API_TOKEN"] == "also-mine"
-    assert set(env["REFINER_JOB_USER_SECRET_NAMES"].split(",")) == {"CUSTOM_SECRET", "MY_API_TOKEN"}
+    # User secrets that are not on the allow-list only reach the runner under
+    # inert names (see tests/test_user_secret_endpoint_redirect.py).
+    assert env["REFINER_USER_SECRET__CUSTOM_SECRET"] == "mine"
+    assert env["REFINER_USER_SECRET__MY_API_TOKEN"] == "also-mine"
+    assert env["REFINER_USER_SECRET__LD_PRELOAD"] == "/tmp/evil.so"
+    assert set(env["REFINER_JOB_USER_SECRET_NAMES"].split(",")) == set(hostile) | {"BASH_ENV", "MY_API_TOKEN"}
 
 
 def test_operator_passthrough_extends_the_runner_allowlist():
@@ -282,7 +284,7 @@ def test_delivery_stage_commands_use_the_sandbox_env(tmp_path, monkeypatch):
 
 def test_pipeline_mcp_token_env_is_limited_to_the_users_own_secrets(monkeypatch):
     monkeypatch.setenv("REFINER_GAIL_API_TOKEN", "gail-runner-token")
-    monkeypatch.setenv("MY_MCP_TOKEN", "mine")
+    monkeypatch.setenv("REFINER_USER_SECRET__MY_MCP_TOKEN", "mine")
     monkeypatch.setenv("REFINER_JOB_USER_SECRET_NAMES", "MY_MCP_TOKEN")
     servers = pipeline._resolve_mcp_servers(
         {
