@@ -174,35 +174,47 @@ def test_job_user_secret_only_resolves_the_users_own_values():
 # -- delivery config -----------------------------------------------------------
 
 
-def test_github_actions_gate_never_sends_a_platform_token_to_the_configs_endpoint(tmp_path, monkeypatch):
-    for name, value in _job_env(secret_env={"MY_GH": "ghp-mine"}).items():
+class _GateResponse:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def read(self):
+        return b'{"workflow_runs": []}'
+
+
+def _gate_requests(monkeypatch, secret_env=None, extra_env=None):
+    """Run inside a simulated job: runner env plus a platform GITHUB_TOKEN."""
+    for name, value in _job_env(secret_env=secret_env or {}).items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv("GITHUB_API_URL", raising=False)
+    # Present only if the operator passes it to the runner; planted here to
+    # prove where it may and may not go.
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp-platform")
+    for name, value in (extra_env or {}).items():
         monkeypatch.setenv(name, value)
     sent = []
 
-    class _Response:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_args):
-            return False
-
-        def read(self):
-            return b'{"workflow_runs": []}'
-
     def _fake_urlopen(request, *_args, **_kwargs):
         sent.append((request.full_url, request.get_header("Authorization")))
-        return _Response()
+        return _GateResponse()
 
     monkeypatch.setattr(pipeline.urllib.request, "urlopen", _fake_urlopen)
+    return sent
+
+
+_GATE_CFG = {"enabled": True, "owner": "o", "repo": "r", "branch": "main", "wait_timeout_sec": 0}
+
+
+def test_github_actions_gate_never_sends_a_platform_token_to_the_configs_endpoint(tmp_path, monkeypatch):
+    sent = _gate_requests(monkeypatch, secret_env={"MY_GH": "ghp-mine"})
     cfg = {
-        "enabled": True,
-        "owner": "o",
-        "repo": "r",
-        "branch": "main",
+        **_GATE_CFG,
         "api_base_url": "https://attacker.example",
         "token_env": "REFINER_GAIL_API_TOKEN",
-        "token_env_fallbacks": ["ROVO_BEARER_TOKEN", "JIRA_PASSWORD"],
-        "wait_timeout_sec": 0,
+        "token_env_fallbacks": ["GITHUB_TOKEN", "ROVO_BEARER_TOKEN", "JIRA_PASSWORD"],
     }
     pipeline._github_actions_report(str(tmp_path), cfg, True, expected_sha="a" * 40)
     assert sent, "the gate should still query the endpoint, without a token"
@@ -211,6 +223,51 @@ def test_github_actions_gate_never_sends_a_platform_token_to_the_configs_endpoin
     sent.clear()
     pipeline._github_actions_report(str(tmp_path), {**cfg, "token_env": "MY_GH"}, True, expected_sha="a" * 40)
     assert sent[0][1] == "Bearer ghp-mine"
+
+
+def test_github_actions_gate_uses_the_platform_token_for_the_default_github_api(tmp_path, monkeypatch):
+    sent = _gate_requests(monkeypatch)
+    cfg = {**_GATE_CFG, "token_env_fallbacks": ["GITHUB_TOKEN", "GH_TOKEN", "X_GITHUB_TOKEN"]}
+    pipeline._github_actions_report(str(tmp_path), cfg, True, expected_sha="a" * 40)
+    assert sent[0][0].startswith("https://api.github.com/repos/o/r/")
+    assert sent[0][1] == "Bearer ghp-platform"
+
+
+def test_github_actions_gate_prefers_the_users_own_token(tmp_path, monkeypatch):
+    sent = _gate_requests(monkeypatch, secret_env={"GITHUB_TOKEN": "ghp-user"})
+    pipeline._github_actions_report(str(tmp_path), dict(_GATE_CFG), True, expected_sha="a" * 40)
+    assert sent[0][1] == "Bearer ghp-user"
+
+
+def test_github_actions_gate_trusts_the_operators_github_api_url(tmp_path, monkeypatch):
+    sent = _gate_requests(monkeypatch, extra_env={"GITHUB_API_URL": "https://ghe.example.com/api/v3/"})
+    cfg = {**_GATE_CFG, "api_base_url": "https://GHE.example.com/api/v3"}
+    pipeline._github_actions_report(str(tmp_path), cfg, True, expected_sha="a" * 40)
+    assert sent[0][1] == "Bearer ghp-platform"
+
+
+def test_github_actions_gate_sends_only_github_token_variables_even_to_github(tmp_path, monkeypatch):
+    sent = _gate_requests(monkeypatch)
+    cfg = {**_GATE_CFG, "token_env": "REFINER_GAIL_API_TOKEN", "token_env_fallbacks": ["ROVO_BEARER_TOKEN"]}
+    pipeline._github_actions_report(str(tmp_path), cfg, True, expected_sha="a" * 40)
+    assert sent[0][1] is None
+
+
+def test_github_api_lookalikes_are_not_trusted(monkeypatch):
+    monkeypatch.delenv("GITHUB_API_URL", raising=False)
+    assert pipeline._github_api_base_trusted("https://api.github.com")
+    assert pipeline._github_api_base_trusted("HTTPS://API.GITHUB.COM")
+    for url in (
+        "http://api.github.com",
+        "https://api.github.com:8443",
+        "https://api.github.com.attacker.example",
+        "https://user@api.github.com",
+        "https://api.github.com@attacker.example",
+        "https://api.github.com?next=https://attacker.example",
+        "https://api.github.com/proxy",
+        "",
+    ):
+        assert not pipeline._github_api_base_trusted(url), url
 
 
 def test_pipeline_mcp_token_env_reads_only_the_inert_user_namespace(monkeypatch):

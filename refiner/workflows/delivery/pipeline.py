@@ -34,7 +34,7 @@ from refiner.language_detector import detect_languages
 from refiner.repo_context import RepoIndex
 from refiner.repo_context import DEFAULT_IGNORED_DIRS
 from refiner.workflows.solver.sandbox import build_command_env, run_bounded
-from refiner.runtime.env import in_refiner_job, job_user_secret
+from refiner.runtime.env import in_refiner_job, job_user_secret, normalize_endpoint
 
 logger = logging.getLogger(__name__)
 
@@ -1405,12 +1405,48 @@ def _parse_github_repo_url(repo_url: str) -> Optional[Tuple[str, str]]:
     return owner, repo
 
 
-def _github_actions_token(cfg: Dict[str, Any]) -> Optional[str]:
+GITHUB_DEFAULT_API_BASE = "https://api.github.com"
+#: Platform variables the gate may read: GitHub token names only, so even a
+#: trusted GitHub endpoint is never sent the Gail token or another credential.
+_GITHUB_TOKEN_ENV_RE = re.compile(r"^(X_)?(GITHUB|GH)_[A-Z0-9_]+$")
+
+
+def _github_api_base_trusted(api_base_url: str) -> bool:
+    """True when ``api_base_url`` is the GitHub API the operator trusts.
+
+    That is the public API (``https://api.github.com``) or the server's
+    ``GITHUB_API_URL`` (GitHub Enterprise), compared on scheme, host, port
+    and path.  A URL with user info, a query or a fragment is never trusted.
+    Users cannot set ``GITHUB_API_URL`` in a job: it is not on the user
+    allow-list in ``refiner.runtime.env``.
+    """
+    raw = str(api_base_url or "").strip()
+    try:
+        parts = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return False
+    if parts.query or parts.fragment or "@" in parts.netloc:
+        return False
+    normalized = normalize_endpoint(raw)
+    if not normalized:
+        return False
+    trusted = {normalize_endpoint(GITHUB_DEFAULT_API_BASE)}
+    configured = normalize_endpoint(os.environ.get("GITHUB_API_URL"))
+    if configured:
+        trusted.add(configured)
+    return normalized in trusted
+
+
+def _github_actions_token(cfg: Dict[str, Any], api_base_url: str = GITHUB_DEFAULT_API_BASE) -> Optional[str]:
     """Token for the GitHub Actions gate, from ``token_env`` or its fallbacks.
 
-    The same config chooses ``api_base_url``, so inside a Refiner job only the
-    user's own secrets qualify (see :func:`_config_secret`); the gate then
-    queries public repositories without a token.
+    The user's own secrets are tried first.  The same config chooses
+    ``api_base_url``, so inside a Refiner job a server-held token follows
+    only to a trusted GitHub API (:func:`_github_api_base_trusted`), and only
+    from a GitHub token variable (``GITHUB_*``, ``GH_*``, ``X_GITHUB_*``).
+    For any other endpoint only the user's own secrets qualify, and the gate
+    queries without a token.  Outside a job (local CLI use) any name is read
+    from the environment.
     """
     env_names: List[str] = []
     token_env = str(cfg.get("token_env") or "").strip()
@@ -1427,6 +1463,13 @@ def _github_actions_token(cfg: Dict[str, Any]) -> Optional[str]:
         value = job_user_secret(name)
         if value:
             return value
+    if in_refiner_job() and _github_api_base_trusted(api_base_url):
+        for name in env_names:
+            if not _GITHUB_TOKEN_ENV_RE.match(name):
+                continue
+            value = os.environ.get(name, "").strip()
+            if value:
+                return value
     return None
 
 
@@ -1494,7 +1537,7 @@ def _github_actions_report(
         "Accept": "application/vnd.github+json",
         "User-Agent": "refiner-delivery-pipeline",
     }
-    token = _github_actions_token(cfg)
+    token = _github_actions_token(cfg, api_base_url)
     if token:
         headers["Authorization"] = f"Bearer {token}"
     request = urllib.request.Request(url, headers=headers, method="GET")

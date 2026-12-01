@@ -189,11 +189,24 @@ Each command also runs under these limits:
 Coding-agent CLIs (Codex, OpenCode) keep the runner's `HOME` and the one LLM
 key they need. They lose the Gail, Atlassian, search and `REFINER_*` settings.
 
-A delivery config comes from the user's repository. Inside a job, its MCP
-`auth_token_env` and its GitHub Actions `token_env`/`token_env_fallbacks`
-resolve only the job's own secrets (`REFINER_USER_SECRET__<NAME>`), never a
-credential the runner holds. The same config chooses the MCP `base_url` and
-the Actions `api_base_url`.
+A delivery config comes from the user's repository, and the same config
+chooses the MCP `base_url` and the GitHub Actions `api_base_url`. Inside a
+job:
+
+- MCP `auth_token_env` resolves only the job's own secrets
+  (`REFINER_USER_SECRET__<NAME>`), never a credential the runner holds.
+- GitHub Actions `token_env`/`token_env_fallbacks` try the job's own secrets
+  first. A server-held token is used only when `api_base_url` is a trusted
+  GitHub API: the default `https://api.github.com`, or the server's
+  `GITHUB_API_URL` (GitHub Enterprise). The match is on scheme, host, port and
+  path, and the URL must have no user info, query or fragment. Even then the
+  token must come from a GitHub token variable (`GITHUB_*`, `GH_*` or
+  `X_GITHUB_*`). For any other endpoint the gate queries without a token.
+- The deployment `GITHUB_TOKEN` is not on the runner allowlist (see above).
+  For the gate to use it in jobs, an operator must pass it through with
+  `REFINER_JOB_ENV_PASSTHROUGH=GITHUB_TOKEN`, and accept that every job
+  runner then holds it. Otherwise the gate uses the user's own GitHub token,
+  or no token.
 
 ### Non-dumpable processes
 
@@ -250,6 +263,7 @@ Pushes are fast-forward only. There are two exceptions:
 |---|---|---|
 | `REFINER_JOB_ALLOWED_ROOTS` | empty | Extra absolute roots (comma or `:` separated) that admin and service jobs may name |
 | `REFINER_JOB_ENV_PASSTHROUGH` | empty | Extra server variables for the job runner: names, or `PREFIX_*` |
+| `GITHUB_API_URL` | empty | GitHub Enterprise API base that the delivery GitHub Actions gate may send a server-held GitHub token to, besides `https://api.github.com`. It needs `REFINER_JOB_ENV_PASSTHROUGH` to reach jobs. |
 | `REFINER_COMMAND_ENV_PASSTHROUGH` | empty | Extra variables for project commands. Use it for non-secret toolchain settings only. |
 | `REFINER_JOB_PATH` | interpreter dir + `/usr/local/{cargo/,}bin`, `/usr/{s,}bin`, `/{s,}bin` | `PATH` for project commands |
 | `REFINER_PROCESS_NON_DUMPABLE` | `1` for the server and job runners | Set to `0` to allow core dumps and same-user `ptrace` (debugging only) |
