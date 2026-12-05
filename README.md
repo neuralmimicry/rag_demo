@@ -378,6 +378,30 @@ Notes:
     - The same backlog appears in `GET /api/admin/stats` under `billing_outbox`.
     - Alert when `oldest_age_seconds` keeps growing.
 
+### AMES proxy (AARNN Morphoelectrical Synthesis)
+Refiner proxies the AMES web service (`ames-web`), so its UI and API sit on the public Refiner origin.
+
+Settings:
+- `REFINER_AMES_API_BASE` (alias `AMES_API_BASE`): the ames-web base URL, for example `http://ames-host:8096`. If it is empty, AMES is off: `/api/ames/*` returns 503 `{"error":"ames_not_configured"}`, `/ames/` returns 503, and nothing is sent to AMES.
+- `REFINER_AMES_TIMEOUT`: upstream timeout in seconds (default `15`).
+- `REFINER_AMES_SSE_MAX_STREAMS`: the most event streams open at once (default `8`). Requests beyond that get 503.
+- `REFINER_AMES_SSE_MAX_SECONDS`: the longest one event stream stays open (default `300`). EventSource clients then reconnect.
+
+Routes (paths are forwarded unchanged; run ames-web with `AMES_BASE_PATH=/ames`):
+- `GET|HEAD|POST /api/ames/<path>` goes to `${REFINER_AMES_API_BASE}/api/ames/<path>`, with the query string.
+- `GET /api/ames/v1/events` is relayed as a server-sent event stream. It is not buffered, and it is sent with `X-Accel-Buffering: no`.
+- `GET /ames` redirects (308) to `/ames/`. `GET|HEAD /ames/<path>` goes to `${REFINER_AMES_API_BASE}/ames/<path>`.
+
+Access:
+- The caller must be signed in (a Refiner or Customers session, or a Customers service-account bearer token). Otherwise the API returns 401 and the UI redirects to `/login`.
+- GET and HEAD need `ames:observe`, and POST needs `ames:use`. Without it the response is 403.
+- Admins hold `ames:control`. Other users and service accounts get only what Customers grants them.
+- The caller's `Authorization` header and cookies are forwarded, so ames-web checks them again with Customers. `Set-Cookie` from ames-web is dropped.
+- A POST body may be at most 2 MiB (413 beyond). `POST /api/ames/v1/circuits` accepts JSON only (415 otherwise).
+- A forwarded path may contain only `[A-Za-z0-9._/-]`, with no `..`, no empty or `.` segments and no percent-escapes (400 otherwise).
+
+`GET /api/health` reports the integration under `service_integrations.ames`. The Control Room and Admin headers show an AMES link when AMES is configured and the viewer holds `ames:observe`.
+
 ### Container build and deployment (Podman + Kubernetes)
 The `Containerfile` is now aligned for both local container runtime use and Kubernetes:
 - non-root runtime user (`uid/gid 10001`)

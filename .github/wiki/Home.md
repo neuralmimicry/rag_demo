@@ -30,6 +30,7 @@ Refiner is the single public API origin for the NeuralMimicry platform. All brow
 - **Speech-to-text** → [nmstt](https://github.com/neuralmimicry/nmstt) (when `REFINER_STT_BACKEND=server`)
 - **LLM completions** → [Gail](https://github.com/neuralmimicry/gail) (when `REFINER_GAIL_ENABLED=1`)
 - **Token ledger** → [nmchain](https://github.com/neuralmimicry/nmchain) (when `REFINER_CHAIN_API_BASE` is set)
+- **FPAA circuit synthesis (AMES)** → ames-web, under `/ames/` and `/api/ames/` (when `REFINER_AMES_API_BASE` is set)
 
 ## Getting started (local)
 

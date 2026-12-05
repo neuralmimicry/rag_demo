@@ -39,6 +39,9 @@
         {% if user_role == 'admin' %}
         <a class="site-nav-link" href="/admin">Admin</a>
         {% endif %}
+        {% if ames_nav_visible %}
+        <a class="site-nav-link" href="/ames/">AMES</a>
+        {% endif %}
         <a class="site-nav-link site-nav-logout" href="/logout">Log out</a>
         <a class="site-nav-link" href="{{ site_base }}/contact">Contact</a>
         <a class="site-nav-link site-nav-cta" href="{{ site_base }}/subscribe">Subscribe</a>

@@ -38,7 +38,7 @@ from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeoutError, as_completed
 from dataclasses import dataclass, field
 from email.message import EmailMessage
-from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
+from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import urlparse, urlencode, quote
 from zoneinfo import ZoneInfo
 
@@ -59,6 +59,7 @@ from flask import (
     send_from_directory,
     g,
     has_request_context,
+    stream_with_context,
 )
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
@@ -144,6 +145,7 @@ from refiner_routes.rag import register_rag_routes
 from refiner_routes.admin import register_admin_routes
 from refiner_routes.auth import register_auth_routes
 from refiner_routes.jobs import register_jobs_routes
+from refiner_routes.ames import register_ames_routes
 from assistant_api.admin_handlers import build_assistant_admin_handlers
 from assistant_api.assistant_handlers import build_assistant_handlers
 from assistant_api.rag_handlers import build_rag_handlers
@@ -400,6 +402,15 @@ CUSTOMERS_API_BASE = (_env_first("REFINER_CUSTOMERS_API_BASE", "CUSTOMERS_API_BA
 CUSTOMERS_TIMEOUT = max(1.0, float(_env_first("REFINER_CUSTOMERS_TIMEOUT", default="5")))
 BILLING_API_BASE = (_env_first("REFINER_BILLING_API_BASE", "BILLING_API_BASE") or "").strip().rstrip("/")
 BILLING_TIMEOUT = max(1.0, float(_env_first("REFINER_BILLING_TIMEOUT", default="10")))
+# AMES (AARNN Morphoelectrical Synthesis) web service.  Empty base = disabled.
+AMES_API_BASE = (_env_first("REFINER_AMES_API_BASE", "AMES_API_BASE") or "").strip().rstrip("/")
+AMES_TIMEOUT = max(1.0, float(_env_first("REFINER_AMES_TIMEOUT", default="15")))
+AMES_SSE_MAX_STREAMS = max(1, int(_env_first("REFINER_AMES_SSE_MAX_STREAMS", default="8")))
+AMES_SSE_MAX_SECONDS = max(1.0, float(_env_first("REFINER_AMES_SSE_MAX_SECONDS", default="300")))
+# A stream with no upstream bytes (events or keep-alive comments) for this long
+# is closed, so the lifetime cap holds even when AMES goes quiet.
+AMES_SSE_IDLE_SECONDS = 60.0
+AMES_MAX_BODY_BYTES = 2 * 1024 * 1024
 STT_LEARNING_ENABLED = _env_flag("REFINER_STT_LEARNING_ENABLED", True)
 STT_LEARNING_ROOT = os.path.join(JOB_ROOT, "stt_learning")
 STT_LEARNING_ALLOW_NETWORK = _env_flag("REFINER_STT_LEARNING_ALLOW_NETWORK", True)
@@ -9211,6 +9222,14 @@ def _billing_enabled() -> bool:
     return bool(BILLING_SERVICE and BILLING_SERVICE.base_url)
 
 
+def _ames_enabled() -> bool:
+    return bool(AMES_API_BASE)
+
+
+def _is_ames_path(path: str) -> bool:
+    return path == "/ames" or path.startswith("/ames/") or path.startswith("/api/ames/")
+
+
 def _current_request_auth_headers() -> Tuple[Optional[str], Optional[str]]:
     if not has_request_context():
         return None, None
@@ -9327,6 +9346,7 @@ SERVICE_ACCESS_PUBLIC_DEFAULTS = {
     "conductor": SERVICE_ACCESS_NONE,
     "customers": SERVICE_ACCESS_NONE,
     "nmchain": SERVICE_ACCESS_NONE,
+    "ames": SERVICE_ACCESS_NONE,
 }
 
 SERVICE_ACCESS_AUTHENTICATED_DEFAULTS = {
@@ -9875,15 +9895,30 @@ def _forward_proxy_headers(*, include_auth: bool = True, include_cookie: bool = 
     return headers
 
 
-def _proxy_service_request(base_url: str, timeout: float, *, path: Optional[str] = None) -> Response:
+def _proxy_service_request(
+    base_url: str,
+    timeout: float,
+    *,
+    path: Optional[str] = None,
+    body: Optional[bytes] = None,
+) -> Response:
+    """Forward the current request to ``base_url`` and relay the response.
+
+    ``body`` overrides the request body, for callers that have already read
+    (and size-checked) it from the input stream.
+    """
     target_path = path if path is not None else request.path
     url = base_url.rstrip("/") + target_path
+    if request.method in {"GET", "HEAD"}:
+        data = None
+    else:
+        data = body if body is not None else request.get_data(cache=True)
     try:
         upstream = _external_http_request(
             method=request.method,
             url=url,
             params=request.args,
-            data=request.get_data(cache=True) if request.method not in {"GET", "HEAD"} else None,
+            data=data,
             headers=_forward_proxy_headers(),
             allow_redirects=False,
             timeout=timeout,
@@ -14256,6 +14291,11 @@ def _require_login() -> Optional[Response]:
         return None
     if _customers_enabled() and (path.startswith("/api/profile") or path.startswith("/api/team-invitations/") or path == "/api/teams"):
         return None
+    # AMES routes check ames:* access themselves (see _ames_authorize), so a
+    # service account holding only an ames grant is not refused for lacking
+    # refiner:use.  They answer 503 before the access check when AMES is off.
+    if _is_ames_path(path):
+        return None
     if (
         path.startswith("/static/")
         or path.startswith("/public/")
@@ -14378,6 +14418,7 @@ def index() -> str:
         user_role=_user_role(user) if user else None,
         api_base=API_BASE,
         site_base=SITE_BASE,
+        ames_nav_visible=_ames_nav_visible(user),
     )
 
 
@@ -14406,6 +14447,7 @@ def admin_dashboard() -> Response:
         api_base=API_BASE,
         site_base=SITE_BASE,
         active_window_sec=ACTIVE_WINDOW_SEC,
+        ames_nav_visible=_ames_nav_visible(user),
     )
 
 
@@ -16738,6 +16780,10 @@ def health() -> Response:
                 "billing": {
                     "enabled": _billing_enabled(),
                     "base_url": BILLING_SERVICE.base_url if _billing_enabled() else None,
+                },
+                "ames": {
+                    "enabled": _ames_enabled(),
+                    "base_url": AMES_API_BASE if _ames_enabled() else None,
                 },
             },
         }
@@ -19151,6 +19197,263 @@ def billing_dashboard_admin_data() -> Response:
     return _proxy_service_request(BILLING_API_BASE, BILLING_TIMEOUT)
 
 
+# --- AMES (AARNN Morphoelectrical Synthesis) proxy ---------------------------
+#
+# Paths are forwarded unchanged: /api/ames/<rest> -> ${AMES}/api/ames/<rest> and
+# /ames/<rest> -> ${AMES}/ames/<rest> (ames-web runs with AMES_BASE_PATH=/ames).
+# Refiner checks ames:observe (GET/HEAD) or ames:use (POST) first, then forwards
+# the caller's Authorization header and cookies so ames-web checks them again
+# with Customers.
+
+_AMES_FORWARD_PATH_RE = re.compile(r"[A-Za-z0-9._/-]*")
+_ames_sse_lock = threading.Lock()
+_ames_sse_active = 0
+
+
+def _ames_forward_path_is_safe(rest: str) -> bool:
+    """Accept only plain ``[A-Za-z0-9._/-]`` paths that stay under the proxied prefix.
+
+    Dot segments, empty segments and any percent-escape in the raw request
+    path (``%2F``, ``%5C``, ``%2E`` ...) are refused, because the WSGI server
+    has already decoded them before ``rest`` is matched.
+    """
+    if not _AMES_FORWARD_PATH_RE.fullmatch(rest or ""):
+        return False
+    if ".." in rest or rest.startswith("/") or "//" in rest:
+        return False
+    if any(segment == "." for segment in rest.split("/")):
+        return False
+    raw_uri = str(request.environ.get("RAW_URI") or request.environ.get("REQUEST_URI") or "")
+    raw_path = raw_uri.split("?", 1)[0]
+    return "%" not in raw_path and "\\" not in raw_path
+
+
+def _ames_authorize(minimum: str, *, browser: bool = False) -> Optional[Response]:
+    """Require a signed-in identity holding ``ames:<minimum>``.
+
+    Uses the identity Refiner already resolved (local session, Customers
+    session or Customers service-account bearer); service accounts only hold
+    what Customers grants them explicitly.
+    """
+    user = _current_user()
+    if not user:
+        if browser:
+            next_path = request.path
+            if request.query_string:
+                next_path = f"{next_path}?{request.query_string.decode('latin-1')}"
+            if AUTH_MODE == "oidc":
+                return redirect(url_for("oidc_login", next=next_path))
+            return redirect(url_for("login", next=next_path))
+        return jsonify({"error": "unauthorized"}), 401
+    identity = _current_auth_profile() or _current_auth_identity()
+    if not _identity_has_service_access(identity, "ames", minimum):
+        if browser:
+            return make_response("Forbidden", 403)
+        return jsonify({"error": "forbidden", "service": "ames", "required_access": minimum}), 403
+    return None
+
+
+def _ames_nav_visible(user: Optional[str]) -> bool:
+    """Show the AMES link only when AMES is configured and the viewer holds ames:observe."""
+    if not user or not _ames_enabled():
+        return False
+    identity = _current_auth_profile() or _current_auth_identity()
+    return _identity_has_service_access(identity, "ames", SERVICE_ACCESS_OBSERVE)
+
+
+def _ames_read_body() -> Optional[bytes]:
+    """Read the request body, or return ``None`` if it exceeds AMES_MAX_BODY_BYTES.
+
+    Reads at most one byte past the cap, so a chunked upload without a
+    Content-Length cannot make Refiner buffer an unbounded body.
+    """
+    declared = request.content_length
+    if declared is not None and declared > AMES_MAX_BODY_BYTES:
+        return None
+    chunks: List[bytes] = []
+    total = 0
+    while True:
+        chunk = request.stream.read(min(65536, AMES_MAX_BODY_BYTES + 1 - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+        if total > AMES_MAX_BODY_BYTES:
+            return None
+    return b"".join(chunks)
+
+
+def _ames_relay(result: Any) -> Any:
+    """Drop upstream Set-Cookie: AMES has no session of its own on this origin."""
+    if isinstance(result, Response):
+        result.headers.remove("Set-Cookie")
+    return result
+
+
+def _ames_sse_try_acquire() -> bool:
+    global _ames_sse_active
+    with _ames_sse_lock:
+        if _ames_sse_active >= AMES_SSE_MAX_STREAMS:
+            return False
+        _ames_sse_active += 1
+        return True
+
+
+def _ames_sse_release() -> None:
+    global _ames_sse_active
+    with _ames_sse_lock:
+        _ames_sse_active = max(0, _ames_sse_active - 1)
+
+
+class _AmesEventStreamLease:
+    """One counted SSE slot and its upstream response; ``close`` is idempotent."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._closed = False
+        self.upstream: Optional[requests.Response] = None
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        upstream = self.upstream
+        if upstream is not None:
+            try:
+                upstream.close()
+            except Exception as exc:  # pragma: no cover - defensive
+                logger.debug("closing AMES event stream failed: %s", exc)
+        _ames_sse_release()
+
+
+def _ames_read_limited(upstream: requests.Response, limit: int = AMES_MAX_BODY_BYTES) -> bytes:
+    body = bytearray()
+    for chunk in upstream.iter_content(chunk_size=65536):
+        body.extend(chunk)
+        if len(body) >= limit:
+            break
+    return bytes(body[:limit])
+
+
+def _ames_proxy_event_stream(upstream_path: str) -> Response:
+    """Relay the AMES server-sent event stream chunk by chunk.
+
+    Streams are bounded: at most AMES_SSE_MAX_STREAMS at once (503 beyond),
+    each closed after AMES_SSE_MAX_SECONDS or AMES_SSE_IDLE_SECONDS without
+    upstream bytes; EventSource clients then reconnect.  The upstream
+    response and the slot are released however the stream ends.  The
+    upstream request runs on this request's own thread, not the shared
+    outbound pool, so a long stream never holds a pool worker.
+    """
+    if not _ames_sse_try_acquire():
+        response = jsonify({"error": "ames_stream_capacity", "max_streams": AMES_SSE_MAX_STREAMS})
+        response.status_code = 503
+        response.headers["Retry-After"] = "5"
+        return response
+    lease = _AmesEventStreamLease()
+    url = AMES_API_BASE + upstream_path
+    headers = _forward_proxy_headers()
+    headers["Accept"] = "text/event-stream"
+    headers["Accept-Encoding"] = "identity"
+    last_event_id = request.headers.get("Last-Event-ID")
+    if last_event_id:
+        headers["Last-Event-ID"] = last_event_id
+    try:
+        upstream = requests.request(
+            "GET",
+            url,
+            params=request.args,
+            headers=headers,
+            stream=True,
+            allow_redirects=False,
+            timeout=(AMES_TIMEOUT, min(AMES_SSE_IDLE_SECONDS, AMES_SSE_MAX_SECONDS)),
+        )
+    except requests.RequestException as exc:
+        lease.close()
+        logger.warning("AMES event stream request failed for %s: %s", url, exc)
+        return jsonify({"error": "upstream_unavailable"}), 503
+    lease.upstream = upstream
+    content_type = str(upstream.headers.get("Content-Type") or "")
+    if upstream.status_code != 200 or not content_type.lower().startswith("text/event-stream"):
+        # Errors (401/403/404/5xx) are ordinary bounded bodies: relay them as-is.
+        try:
+            body = _ames_read_limited(upstream)
+        except (requests.RequestException, OSError) as exc:
+            logger.warning("AMES event stream error body read failed for %s: %s", url, exc)
+            body = b""
+        finally:
+            lease.close()
+        relayed = Response(body, status=upstream.status_code)
+        if content_type:
+            relayed.headers["Content-Type"] = content_type
+        return relayed
+
+    deadline = time.monotonic() + AMES_SSE_MAX_SECONDS
+
+    def generate() -> Iterator[bytes]:
+        try:
+            for chunk in upstream.iter_content(chunk_size=None):
+                if chunk:
+                    yield chunk
+                if time.monotonic() >= deadline:
+                    break
+        except (requests.RequestException, OSError) as exc:
+            logger.info("AMES event stream closed: %s", exc)
+        finally:
+            lease.close()
+
+    response = Response(stream_with_context(generate()), status=200, mimetype="text/event-stream")
+    response.headers["Cache-Control"] = "no-cache"
+    response.headers["X-Accel-Buffering"] = "no"
+    # Runs even if the generator never started (client gone before the first byte).
+    response.call_on_close(lease.close)
+    return response
+
+
+def ames_api(rest: str) -> Response:
+    """Proxy ``/api/ames/<rest>`` to the AMES web service, path unchanged."""
+    if not _ames_enabled():
+        return jsonify({"error": "ames_not_configured"}), 503
+    if not _ames_forward_path_is_safe(rest):
+        return jsonify({"error": "invalid_path"}), 400
+    required = SERVICE_ACCESS_USE if request.method == "POST" else SERVICE_ACCESS_OBSERVE
+    denied = _ames_authorize(required)
+    if denied is not None:
+        return denied
+    upstream_path = f"/api/ames/{rest}"
+    if request.method == "POST":
+        if rest.rstrip("/") == "v1/circuits" and not request.is_json:
+            return jsonify({"error": "unsupported_media_type", "details": "Send application/json."}), 415
+        body = _ames_read_body()
+        if body is None:
+            return jsonify({"error": "payload_too_large", "max_bytes": AMES_MAX_BODY_BYTES}), 413
+        return _ames_relay(_proxy_service_request(AMES_API_BASE, AMES_TIMEOUT, path=upstream_path, body=body))
+    if request.method == "GET" and rest == "v1/events":
+        return _ames_proxy_event_stream(upstream_path)
+    return _ames_relay(_proxy_service_request(AMES_API_BASE, AMES_TIMEOUT, path=upstream_path))
+
+
+def ames_ui_redirect() -> Response:
+    """Send ``/ames`` to ``/ames/`` so the UI's relative asset paths resolve."""
+    target = "/ames/"
+    if request.query_string:
+        target = f"{target}?{request.query_string.decode('latin-1')}"
+    return redirect(target, code=308)
+
+
+def ames_ui(rest: str = "") -> Response:
+    """Proxy the AMES single-page UI and its assets, path unchanged."""
+    if not _ames_enabled():
+        return Response("AMES is not configured on this Refiner.", status=503, mimetype="text/plain")
+    if not _ames_forward_path_is_safe(rest):
+        return Response("Invalid path.", status=400, mimetype="text/plain")
+    denied = _ames_authorize(SERVICE_ACCESS_OBSERVE, browser=True)
+    if denied is not None:
+        return denied
+    return _ames_relay(_proxy_service_request(AMES_API_BASE, AMES_TIMEOUT, path=f"/ames/{rest}"))
+
+
 def secrets() -> Response:
     """Handle the secrets route."""
     user = _current_user()
@@ -20056,6 +20359,12 @@ if hasattr(app, "add_url_rule"):
             "delete_secret": delete_secret,
             "github_tree": github_tree,
         },
+    )
+    register_ames_routes(
+        app,
+        ames_api=ames_api,
+        ames_ui_redirect=ames_ui_redirect,
+        ames_ui=ames_ui,
     )
     if TODO_SCHEDULER_ENABLED:
         todo_scheduler.start()
