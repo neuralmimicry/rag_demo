@@ -107,7 +107,7 @@
       {
         "name": "LocalDraft",
         "provider": "ollama",
-        "model": "qwen2.5-coder:7b",
+        "model": "qwen-latest",
         "roles": ["planner", "assistant"],
         "specialties": ["local", "draft", "code"],
         "weight": 0.2
