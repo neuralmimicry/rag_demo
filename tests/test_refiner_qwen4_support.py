@@ -2,10 +2,14 @@
 
 Covers model-name parsing, capability hints, the Ollama inventory and
 fallback, the `qwen-latest` family alias on both the direct Ollama path and
-the Gail path, and Ollama's architecture-prefixed context length.
+the Gail path (including Gail's fallback when it cannot serve the alias),
+the LocalDraft provider that uses the alias, and Ollama's
+architecture-prefixed context length.
 """
 
+import json
 import time
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -17,6 +21,7 @@ from refiner.refiner_ai_model_inventory import (
     _active_parameter_billions_from_model_name,
     _infer_capabilities_from_model_name,
     _parameter_billions_from_model_name,
+    configured_candidate_models,
     family_alias_family,
     fetch_ollama_tags,
     qwen_generation,
@@ -337,18 +342,134 @@ def test_gail_family_alias_usage_is_local_and_not_chargeable(monkeypatch):
     assert events[0]["credential_source"] == "local"
 
 
-def test_gail_degraded_alias_answer_is_an_error(monkeypatch):
+def _degraded_body():
+    body = _chat_body(resolved_model="degraded_safety", provider="gail")
+    body["id"] = "chatcmpl_degraded_0001"
+    return body
+
+
+@pytest.fixture(autouse=True)
+def _no_held_back_aliases():
+    from refiner import refiner_ai_gail
+
+    refiner_ai_gail._GAIL_ALIAS_HELD_BACK_UNTIL.clear()
+    yield
+    refiner_ai_gail._GAIL_ALIAS_HELD_BACK_UNTIL.clear()
+
+
+def _route_gail(monkeypatch, alias_answer):
+    """Fake Gail: the alias route gives ``alias_answer``, /v1/llm/* a normal answer."""
+    from refiner import refiner_ai_gail
+
+    calls = []
+
+    def _fake_post(url, *, headers, json_payload, timeout, max_retries):
+        calls.append((url.rsplit("/v1/", 1)[-1], json_payload))
+        if url.endswith("/v1/chat/completions"):
+            if isinstance(alias_answer, Exception):
+                raise alias_answer
+            return alias_answer
+        return _FakeResponse({"text": "drafted", "provider": "ollama", "model": "qwen2.5-coder:7b", "latency_ms": 30})
+
+    monkeypatch.setattr(refiner_ai_gail, "_http_post", _fake_post)
+    return calls
+
+
+def test_gail_degraded_alias_answer_without_a_safe_replacement_is_an_error(monkeypatch):
+    _enable_gail(monkeypatch)
+    calls = _route_gail(monkeypatch, _FakeResponse(_degraded_body()))
+
+    # Without a model, Gail's "openai" provider could pick a hosted,
+    # chargeable model, so there is no fallback.
+    provider = get_provider("openai", model="qwen-latest")
+    with pytest.raises(LLMError) as exc:
+        provider.predict([{"role": "user", "content": "Plan the fix."}])
+    assert "qwen-latest" in str(exc.value)
+    assert [route for route, _ in calls] == ["chat/completions"]
+
+
+@pytest.mark.parametrize(
+    "alias_answer",
+    [
+        _FakeResponse(_degraded_body()),
+        _FakeResponse({"error": "unknown model qwen-latest"}, status_code=400),
+    ],
+    ids=["degraded", "unknown-model"],
+)
+def test_gail_unserved_alias_falls_back_to_gails_own_ollama_model(monkeypatch, alias_answer):
+    """LocalDraft through Gail keeps working while Gail cannot resolve qwen-latest."""
+    _enable_gail(monkeypatch)
+    calls = _route_gail(monkeypatch, alias_answer)
+
+    provider = get_provider("ollama", model="qwen-latest")
+    response = provider.predict([{"role": "user", "content": "Draft it."}])
+
+    assert response.text == "drafted"
+    assert [route for route, _ in calls] == ["chat/completions", "llm/complete"]
+    fallback = calls[1][1]
+    assert fallback["preferred_provider"] == "ollama"
+    # No model: Gail uses its default for its self-hosted Ollama.
+    assert fallback["preferred_model"] is None
+    # The alias stays the provider's model, so it is asked for again later.
+    assert provider.gail_source_model == "qwen-latest"
+
+
+def test_gail_unserved_alias_is_held_back_then_retried(monkeypatch):
     _enable_gail(monkeypatch)
     from refiner import refiner_ai_gail
 
-    body = _chat_body(resolved_model="degraded_safety", provider="gail")
-    body["id"] = "chatcmpl_degraded_0001"
-    monkeypatch.setattr(refiner_ai_gail, "_http_post", lambda *a, **k: _FakeResponse(body))
+    now = [1000.0]
+    monkeypatch.setattr(refiner_ai_gail, "_monotonic", lambda: now[0])
+    monkeypatch.setenv("REFINER_GAIL_ALIAS_RETRY_SECONDS", "300")
+    calls = _route_gail(monkeypatch, _FakeResponse(_degraded_body()))
+    provider = get_provider("ollama", model="qwen-latest")
+
+    provider.predict([{"role": "user", "content": "one"}])
+    now[0] += 299
+    provider.predict([{"role": "user", "content": "two"}])
+    now[0] += 2
+    provider.predict([{"role": "user", "content": "three"}])
+
+    assert [route for route, _ in calls] == [
+        "chat/completions",
+        "llm/complete",
+        # Held back: straight to Gail's ordinary route.
+        "llm/complete",
+        # The window is over: the alias is tried again.
+        "chat/completions",
+        "llm/complete",
+    ]
+
+
+def test_gail_unserved_alias_falls_back_to_the_model_it_replaced(monkeypatch):
+    _enable_gail(monkeypatch)
+    monkeypatch.setenv("REFINER_GAIL_QWEN_ALIAS", "qwen-latest")
+    calls = _route_gail(monkeypatch, _FakeResponse({"error": "no healthy endpoint"}, status_code=503))
+
+    provider = build_workflow_provider(
+        workflow="project_solver",
+        role="planner",
+        preferred_provider="openai",
+        preferred_model="qwen3.5:9b",
+    )
+    assert provider.gail_source_model == "qwen-latest"
+    provider.predict([{"role": "user", "content": "Plan the fix."}])
+
+    assert [route for route, _ in calls] == ["chat/completions", "llm/complete"]
+    assert calls[1][1]["preferred_provider"] == "openai"
+    assert calls[1][1]["preferred_model"] == "qwen3.5:9b"
+
+
+def test_gail_alias_timeout_is_not_treated_as_an_unserved_alias(monkeypatch):
+    _enable_gail(monkeypatch)
+    calls = _route_gail(monkeypatch, LLMError("HTTP POST failed after 1 attempts: read timed out"))
 
     provider = get_provider("ollama", model="qwen-latest")
     with pytest.raises(LLMError) as exc:
         provider.predict([{"role": "user", "content": "Plan the fix."}])
-    assert "qwen-latest" in str(exc.value)
+    assert "timed out" in str(exc.value)
+    # Gail did not answer, so the ordinary route is not tried on top.
+    assert [route for route, _ in calls] == ["chat/completions"]
 
 
 def test_qwen_picks_keep_their_model_unless_the_alias_is_enabled(monkeypatch):
@@ -377,3 +498,99 @@ def test_qwen_picks_keep_their_model_unless_the_alias_is_enabled(monkeypatch):
     # An unknown alias value leaves models unchanged.
     monkeypatch.setenv("REFINER_GAIL_QWEN_ALIAS", "qwen")
     assert get_provider("ollama", model="qwen2.5-coder:7b").gail_source_model == "qwen2.5-coder:7b"
+
+
+# --- LocalDraft follows the newest installed Qwen -------------------------------
+
+REPO_CONFIG = Path(__file__).resolve().parents[1] / "config.json"
+
+
+def _local_draft_spec():
+    cfg = json.loads(REPO_CONFIG.read_text(encoding="utf-8"))
+    specs = list(cfg.get("llm_providers") or []) + list((cfg.get("ai_orchestration") or {}).get("providers") or [])
+    return next(spec for spec in specs if spec.get("name") == "LocalDraft")
+
+
+def test_local_draft_asks_for_the_newest_installed_qwen():
+    spec = _local_draft_spec()
+    assert spec["provider"] == "ollama"
+    assert spec["model"] == "qwen-latest"
+
+
+def test_a_configured_alias_is_listed_as_qwen4_not_as_a_model(monkeypatch, tmp_path):
+    config = tmp_path / "config.json"
+    config.write_text(
+        json.dumps({"ai_orchestration": {"providers": [_local_draft_spec()]}}),
+        encoding="utf-8",
+    )
+    for key in ("OLLAMA_MODEL", "OLLAMA_DEFAULT_MODEL", "SOLVER_OLLAMA_MODEL"):
+        monkeypatch.delenv(key, raising=False)
+
+    assert [entry["model"] for entry in configured_candidate_models(str(config))] == [QWEN4_MODEL]
+    monkeypatch.setenv("OLLAMA_MODEL", "qwen-latest")
+    assert [entry["model"] for entry in configured_candidate_models(str(config))] == [QWEN4_MODEL, QWEN4_MODEL]
+
+
+def _installed(model, size_bytes, parameter_billions, capabilities):
+    return {
+        "model": model,
+        "installed": True,
+        "aliases": [model],
+        "size_bytes": size_bytes,
+        "parameter_billions": parameter_billions,
+        "capabilities": capabilities,
+    }
+
+
+def test_local_draft_works_before_qwen4_and_moves_to_it_once_installed(monkeypatch, tmp_path):
+    from refiner.refiner_ai_model_inventory import build_model_inventory_snapshot
+
+    config = tmp_path / "config.json"
+    config.write_text(
+        json.dumps({"ai_orchestration": {"enabled": True, "providers": [_local_draft_spec()]}}),
+        encoding="utf-8",
+    )
+    for key in ("OLLAMA_MODEL", "OLLAMA_DEFAULT_MODEL", "SOLVER_OLLAMA_MODEL"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("REFINER_AI_MODEL_INVENTORY_PATH", str(tmp_path / "inventory.json"))
+    monkeypatch.setattr(
+        "refiner_ai_model_inventory.host_resource_snapshot",
+        lambda _path=None: {
+            "memory": {"total_bytes": 64 * 1024 ** 3, "available_bytes": 56 * 1024 ** 3, "budget_bytes": 48 * 1024 ** 3},
+            "disk": {"path": str(tmp_path), "total_bytes": 500 * 1024 ** 3, "free_bytes": 200 * 1024 ** 3, "budget_bytes": 150 * 1024 ** 3},
+            "gpu": {"available": False, "total_bytes": None, "free_bytes": None, "device_count": 0, "probed": False},
+        },
+    )
+    # Every request sees a fresh inventory, as after a poll.
+    monkeypatch.setattr("refiner_ai_model_inventory._snapshot_stale", lambda _snapshot, _poll: True)
+    installed = [_installed("qwen2.5-coder:7b", 4_700_000_000, 7.0, ["chat", "reasoning", "code"])]
+    monkeypatch.setattr(
+        "refiner_ai_model_inventory.fetch_ollama_tags",
+        lambda _base_url, timeout=None: {"ok": True, "status_code": 200, "latency_ms": 5, "message": "ok", "models": list(installed)},
+    )
+
+    def _resolve():
+        return resolve_ollama_model_for_request(
+            "qwen-latest",
+            prompt_text="Draft the change.",
+            config_path=str(config),
+            base_url="http://ollama.local:11434",
+        )
+
+    # Before Qwen4 is installed: the newest installed Qwen serves, and Qwen4
+    # is the download candidate. The alias is not listed as a model.
+    snapshot = build_model_inventory_snapshot(str(config), base_url="http://ollama.local:11434")
+    models = {entry["model"]: entry for entry in snapshot["models"]}
+    assert "qwen-latest" not in models and "qwen-latest:latest" not in models
+    assert models[QWEN4_MODEL]["download_recommended"] is True
+    # Listed for LocalDraft (the alias) as well as for the default hints.
+    assert "ai_orchestration" in models[QWEN4_MODEL]["sources"]
+    before = _resolve()
+    assert before["selected_model"] == "qwen2.5-coder:7b"
+    assert before["reason"] == "family_alias_resolved"
+
+    # Once Qwen4 is installed, the same alias moves to it.
+    installed.append(_installed(QWEN4_MODEL, 32_897_838_496, 35.0, ["chat", "reasoning", "code"]))
+    after = _resolve()
+    assert after["selected_model"] == QWEN4_MODEL
+    assert after["reason"] == "family_alias_resolved"

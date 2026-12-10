@@ -54,6 +54,13 @@ _DEFAULT_MODEL_HINTS: Dict[str, List[str]] = {
 FAMILY_ALIASES: Dict[str, str] = {
     "qwen-latest": "qwen",
 }
+# The newest known model of each aliased family. A configured alias is not
+# an Ollama model, so the inventory lists this model in its place: it is
+# what the alias moves to once it is installed, and the download candidate
+# until then.
+FAMILY_NEWEST_MODELS: Dict[str, str] = {
+    "qwen": QWEN4_MODEL,
+}
 _ROLE_CAPABILITY_HINTS: Dict[str, Set[str]] = {
     "general": {"chat", "reasoning"},
     "assistant": {"chat"},
@@ -328,6 +335,15 @@ def family_alias_family(model: Any) -> Optional[str]:
     if cleaned.endswith(":latest"):
         cleaned = cleaned[: -len(":latest")]
     return FAMILY_ALIASES.get(cleaned)
+
+
+def _inventory_model_name(model: Any) -> str:
+    """The model an inventory entry is for: a family alias becomes its family's newest known model."""
+    cleaned = _normalize_model_name(model)
+    family = family_alias_family(cleaned)
+    if family:
+        return FAMILY_NEWEST_MODELS.get(family, "")
+    return cleaned
 
 
 def qwen_generation(model: Any) -> Optional[float]:
@@ -666,7 +682,7 @@ def host_resource_snapshot(model_store_path: Optional[str] = None) -> Dict[str, 
 
 
 def _candidate_from_spec(spec: Dict[str, Any], source_default: str) -> Optional[Dict[str, Any]]:
-    model_name = _normalize_model_name(spec.get("model") or spec.get("name"))
+    model_name = _inventory_model_name(spec.get("model") or spec.get("name"))
     if not model_name:
         return None
     capabilities = _as_list(spec.get("capabilities"))
@@ -711,7 +727,7 @@ def configured_candidate_models(config_path: Optional[str] = None) -> List[Dict[
         if candidate is not None:
             candidates.append(candidate)
     for key in ("OLLAMA_MODEL", "OLLAMA_DEFAULT_MODEL", "SOLVER_OLLAMA_MODEL"):
-        model_name = _normalize_model_name(os.getenv(key))
+        model_name = _inventory_model_name(os.getenv(key))
         if model_name:
             candidates.append(
                 {

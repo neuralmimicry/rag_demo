@@ -15,7 +15,7 @@ import re
 import time
 import uuid
 from email.utils import parsedate_to_datetime
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import requests
 
@@ -102,12 +102,38 @@ def prefer_gail_family_alias(provider: Optional[str], model: Optional[str]) -> O
     return model
 
 
+class GailAliasUnresolved(LLMError):
+    """Gail answered, but could not serve a model family alias.
+
+    Gail resolves aliases only while its model rotation is enabled and an
+    endpoint of the family is healthy; otherwise it returns an error or a
+    degraded placeholder.
+    """
+
+
+# Gail base URL and alias -> monotonic time until which the alias is not
+# asked for again, after Gail could not serve it.
+_GAIL_ALIAS_HELD_BACK_UNTIL: Dict[Tuple[str, str], float] = {}
+
+
+def gail_alias_retry_seconds() -> int:
+    """Seconds before Refiner asks Gail again for an alias it could not serve."""
+    return max(0, _env_int("REFINER_GAIL_ALIAS_RETRY_SECONDS", 300))
+
+
 def gail_family_alias(model: Optional[str]) -> Optional[str]:
     """The Gail family alias a model name is (``qwen-latest``), else ``None``."""
     name = str(model or "").strip().lower()
     if name.endswith(":latest"):
         name = name[: -len(":latest")]
     return name if name in FAMILY_ALIASES else None
+
+
+def _replace_family_alias_models(payload: Dict[str, Any], replacement: Optional[str]) -> None:
+    """Put ``replacement`` wherever a Gail request payload names a family alias."""
+    for key in ("model", "preferred_model", "fallback_model"):
+        if key in payload and gail_family_alias(payload.get(key)):
+            payload[key] = replacement
 
 
 def _completion_from_openai_chat(body: Dict[str, Any], *, alias: str) -> Dict[str, Any]:
@@ -118,13 +144,13 @@ def _completion_from_openai_chat(body: Dict[str, Any], *, alias: str) -> Dict[st
     """
     gail = body.get("gail") if isinstance(body.get("gail"), dict) else {}
     if gail.get("resolved_model") == "degraded_safety" or str(body.get("id") or "").startswith("chatcmpl_degraded_"):
-        raise LLMError(
+        raise GailAliasUnresolved(
             f"Gail has no healthy endpoint for model family alias {alias} and returned a degraded placeholder."
         )
     choices = body.get("choices") if isinstance(body.get("choices"), list) else []
     message = choices[0].get("message") if choices and isinstance(choices[0], dict) else None
     if not isinstance(message, dict):
-        raise LLMError(f"Gail returned no message for model family alias {alias}.")
+        raise GailAliasUnresolved(f"Gail returned no message for model family alias {alias}.")
     text = message.get("content")
     return {
         "text": text if isinstance(text, str) else "",
@@ -361,6 +387,7 @@ class GailProvider(LLMProvider):
         selection_mode: Optional[str] = None,
         max_candidates: Optional[int] = None,
         inter_request_gap: float = 0.0,
+        alias_fallback_model: Optional[str] = None,
     ) -> None:
         super().__init__(inter_request_gap=inter_request_gap)
         client = _require_gail_client()
@@ -400,6 +427,10 @@ class GailProvider(LLMProvider):
             if self.gail_mode == "workflow" and self.workflow and self.role
             else self.gail_source_provider
         )
+        # The concrete model a family alias replaced (REFINER_GAIL_QWEN_ALIAS),
+        # used when Gail cannot serve the alias.
+        fallback_for_alias = str(alias_fallback_model or "").strip() or None
+        self.alias_fallback_model = None if gail_family_alias(fallback_for_alias) else fallback_for_alias
         self.model = self.gail_source_model or "gail"
         self.gail_passthrough = True
 
@@ -429,17 +460,30 @@ class GailProvider(LLMProvider):
             context_window=self.get_context_window(),
         )
         alias = gail_family_alias(self.gail_source_model)
-        if alias:
-            data = self._complete_family_alias(
-                alias,
-                messages=messages,
-                max_tokens=max_tokens,
-                system=system,
-                temperature=temperature,
-                timeout=request_timeout,
-                reasoning_effort=reasoning_effort,
-            )
-        elif self.gail_mode == "workflow" or gail_route_direct_requests():
+        can_replace_alias, alias_replacement = self._family_alias_replacement()
+        data: Optional[Dict[str, Any]] = None
+        if alias and not (can_replace_alias and self._family_alias_held_back(alias)):
+            try:
+                data = self._complete_family_alias(
+                    alias,
+                    messages=messages,
+                    max_tokens=max_tokens,
+                    system=system,
+                    temperature=temperature,
+                    timeout=request_timeout,
+                    reasoning_effort=reasoning_effort,
+                )
+            except GailAliasUnresolved as exc:
+                if not can_replace_alias:
+                    raise
+                self._hold_back_family_alias(alias)
+                logger.warning(
+                    "%s Asking Gail for %s instead for the next %ss.",
+                    exc,
+                    alias_replacement or f"its default {self.preferred_provider or self.gail_source_provider} model",
+                    gail_alias_retry_seconds(),
+                )
+        if data is None and (self.gail_mode == "workflow" or gail_route_direct_requests()):
             payload = self._build_completion_payload(
                 messages=messages,
                 max_tokens=max_tokens,
@@ -448,8 +492,10 @@ class GailProvider(LLMProvider):
                 timeout=request_timeout,
                 reasoning_effort=reasoning_effort,
             )
+            if alias:
+                _replace_family_alias_models(payload, alias_replacement)
             data = self._post_json("/v1/llm/complete", payload, timeout=request_timeout)
-        else:
+        elif data is None:
             payload = {
                 "request_id": str(uuid.uuid4()),
                 "provider": self.gail_source_provider,
@@ -464,6 +510,8 @@ class GailProvider(LLMProvider):
                 "timeout_seconds": request_timeout,
                 "reasoning_effort": reasoning_effort,
             }
+            if alias:
+                _replace_family_alias_models(payload, alias_replacement)
             data = self._post_json("/v1/llm/direct-complete", payload, timeout=request_timeout)
         response = LLMResponse(
             text=str(data.get("text") or ""),
@@ -529,8 +577,40 @@ class GailProvider(LLMProvider):
             payload["workflow"] = self.workflow
         if self.role:
             payload["role"] = self.role
-        body = self._post_json("/v1/chat/completions", payload, timeout=timeout)
+        try:
+            body = self._post_json("/v1/chat/completions", payload, timeout=timeout)
+        except LLMQuotaError:
+            raise
+        except LLMError as exc:
+            # Gail answered with an error status (unknown model, no healthy
+            # endpoint). Timeouts and connection failures carry no status and
+            # are not alias problems, so they propagate unchanged.
+            if getattr(exc, "status_code", None) is None:
+                raise
+            raise GailAliasUnresolved(f"Gail could not serve model family alias {alias}: {exc}") from exc
         return _completion_from_openai_chat(body if isinstance(body, dict) else {}, alias=alias)
+
+    def _family_alias_replacement(self) -> Tuple[bool, Optional[str]]:
+        """What to ask Gail for when it cannot serve a family alias.
+
+        The concrete model the alias replaced, if any. Otherwise, for a
+        self-hosted provider, no model, so Gail uses its default model for
+        that provider. Any other provider has no safe replacement: without a
+        model, Gail could pick a hosted, chargeable one.
+        """
+        if self.alias_fallback_model:
+            return True, self.alias_fallback_model
+        provider = self.preferred_provider or self.gail_source_provider
+        if str(provider or "").strip().lower() in _SELF_HOSTED_PROVIDERS:
+            return True, None
+        return False, None
+
+    def _family_alias_held_back(self, alias: str) -> bool:
+        until = _GAIL_ALIAS_HELD_BACK_UNTIL.get((self.gail_base_url or "", alias))
+        return until is not None and _monotonic() < until
+
+    def _hold_back_family_alias(self, alias: str) -> None:
+        _GAIL_ALIAS_HELD_BACK_UNTIL[(self.gail_base_url or "", alias)] = _monotonic() + gail_alias_retry_seconds()
 
     def _build_completion_payload(
         self,
@@ -771,6 +851,7 @@ def build_direct_provider(
         direct_access_token=access_token,
         provider_base_url=base_url,
         inter_request_gap=inter_request_gap,
+        alias_fallback_model=model,
     )
 
 
@@ -791,6 +872,7 @@ def build_workflow_provider(
     inter_request_gap: float = 0.0,
     selection_mode: Optional[str] = None,
     max_candidates: Optional[int] = None,
+    alias_fallback_model: Optional[str] = None,
 ) -> GailProvider:
     return GailProvider(
         mode="workflow",
@@ -809,6 +891,7 @@ def build_workflow_provider(
         selection_mode=selection_mode,
         max_candidates=max_candidates,
         inter_request_gap=inter_request_gap,
+        alias_fallback_model=alias_fallback_model or preferred_model,
     )
 
 
@@ -842,6 +925,7 @@ def build_workflow_provider_from_candidates(
         inter_request_gap=inter_request_gap,
         selection_mode=selection_mode,
         max_candidates=max_candidates,
+        alias_fallback_model=primary.get("alias_fallback_model"),
     )
 
 
@@ -853,6 +937,7 @@ def _provider_spec_from_instance(provider: LLMProvider) -> Dict[str, Optional[st
             "api_key": getattr(provider, "gail_source_api_key", None),
             "access_token": getattr(provider, "gail_source_access_token", None),
             "base_url": getattr(provider, "gail_source_base_url", None),
+            "alias_fallback_model": getattr(provider, "alias_fallback_model", None),
         }
     return {
         "provider": str(getattr(provider, "name", "") or "").strip().lower() or None,
@@ -887,7 +972,9 @@ def _decode_json_response(resp: requests.Response, *, provider: str) -> Dict[str
     if resp.status_code == 429 or _payload_indicates_quota(payload):
         raise LLMQuotaError(str(payload.get("message") or payload.get("error") or "Gail quota exceeded"))
     if resp.status_code >= 400:
-        raise LLMError(str(payload.get("message") or payload.get("error") or f"{provider} request failed: {resp.status_code}"))
+        error = LLMError(str(payload.get("message") or payload.get("error") or f"{provider} request failed: {resp.status_code}"))
+        error.status_code = resp.status_code
+        raise error
     if not isinstance(payload, dict):
         raise LLMError(f"{provider} returned a non-object JSON payload")
     return payload
