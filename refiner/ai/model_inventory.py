@@ -36,11 +36,23 @@ _SNAPSHOT_CACHE_MTIME: Optional[float] = None
 _SNAPSHOT_CACHE_VALUE: Optional[Dict[str, Any]] = None
 
 _MODEL_BYTES_PER_BILLION_PARAMS = 0.68 * (1024 ** 3)
+# Qwen4-35B-A3B is a mixture-of-experts model: 35B parameters to hold, about
+# 3B computed per token. It is the first hint for reasoning and code; hosts
+# too small for it (about 32 GiB of RAM) fall through to the 7B hints.
+QWEN4_MODEL = "qwen4:35b-a3b"
 _DEFAULT_MODEL_HINTS: Dict[str, List[str]] = {
     "chat": ["llama3.2"],
-    "reasoning": ["qwen2.5:7b", "llama3.2"],
-    "code": ["qwen2.5-coder:7b"],
+    "reasoning": [QWEN4_MODEL, "qwen2.5:7b", "llama3.2"],
+    "code": [QWEN4_MODEL, "qwen2.5-coder:7b"],
     "vision": ["llava:7b"],
+}
+# Family aliases that mean "the newest model of this family that is ready".
+# Gail resolves `qwen-latest` to the newest healthy Qwen generation its model
+# rotation has seen; the direct Ollama path resolves it from the installed
+# models. The bare name `qwen` is not an alias here: in Ollama it is the
+# legacy Qwen 1 model.
+FAMILY_ALIASES: Dict[str, str] = {
+    "qwen-latest": "qwen",
 }
 _ROLE_CAPABILITY_HINTS: Dict[str, Set[str]] = {
     "general": {"chat", "reasoning"},
@@ -88,6 +100,9 @@ _MODEL_CAPABILITY_HINTS: Dict[str, Set[str]] = {
     "assistant": {"chat"},
     "instruct": {"chat"},
     "llama": {"chat", "reasoning"},
+    # Qwen4 is a general model with tool calling, JSON output and thinking
+    # modes; vision needs its separate projector, so it is not assumed.
+    "qwen4": {"chat", "reasoning", "code"},
     "qwen": {"chat", "reasoning"},
     "mistral": {"chat", "reasoning"},
     "gemma": {"chat", "reasoning"},
@@ -294,6 +309,75 @@ def _parameter_billions_from_model_name(model: str) -> Optional[float]:
     return None
 
 
+def _active_parameter_billions_from_model_name(model: str) -> Optional[float]:
+    """Parameters computed per token for a mixture-of-experts name.
+
+    ``qwen4:35b-a3b`` and ``Qwen3-30B-A3B`` hold 35B/30B parameters but
+    compute about 3B per token. Dense names return ``None``.
+    """
+    lowered = _normalize_model_name(model).lower()
+    match = re.search(r"(?:^|[-_:.])a(\d+(?:\.\d+)?)b\b", lowered)
+    if match:
+        return _safe_float(match.group(1), 0.0) or None
+    return None
+
+
+def family_alias_family(model: Any) -> Optional[str]:
+    """The family a family alias names (``qwen-latest`` -> ``qwen``), else ``None``."""
+    cleaned = _normalize_model_name(model).lower()
+    if cleaned.endswith(":latest"):
+        cleaned = cleaned[: -len(":latest")]
+    return FAMILY_ALIASES.get(cleaned)
+
+
+def qwen_generation(model: Any) -> Optional[float]:
+    """Qwen generation of a model name: ``qwen4:35b-a3b`` -> 4.0,
+    ``qwen3.5:9b`` -> 3.5, ``Qwen2.5-Coder-7B`` -> 2.5, ``ollama/qwen3:8b`` -> 3.0.
+
+    Names without a generation number (``qwen-latest``, ``qwq``) return ``None``.
+    """
+    lowered = _normalize_model_name(model).lower()
+    match = re.search(r"(?:^|[/:_-])qwen(\d+(?:\.\d+)?)(?![\d.])", lowered)
+    if not match:
+        return None
+    return _safe_float(match.group(1), 0.0) or None
+
+
+def _model_family_generation(model: Any, family: str) -> Optional[float]:
+    if family == "qwen":
+        return qwen_generation(model)
+    return None
+
+
+def resolve_family_alias(alias: str, models: Sequence[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The newest runtime-ready installed model of the alias's family.
+
+    Ties within a generation go to the more relevant, then the larger model.
+    """
+    family = family_alias_family(alias)
+    if not family:
+        return None
+    ready = [
+        (generation, item)
+        for item in models
+        if isinstance(item, dict) and item.get("runtime_ready") and item.get("model")
+        for generation in [_model_family_generation(item.get("model"), family)]
+        if generation is not None
+    ]
+    if not ready:
+        return None
+    ready.sort(
+        key=lambda pair: (
+            pair[0],
+            _safe_float(pair[1].get("relevance_score"), 0.0),
+            _safe_float(pair[1].get("parameter_billions"), 0.0),
+            pair[1].get("model") or "",
+        ),
+        reverse=True,
+    )
+    return ready[0][1]
+
+
 def _estimate_size_bytes(model: str, *, explicit_size: Optional[int] = None, parameter_billions: Optional[float] = None) -> Optional[int]:
     if explicit_size is not None and explicit_size > 0:
         return int(explicit_size)
@@ -458,6 +542,7 @@ def fetch_ollama_tags(base_url: str, timeout: Optional[int] = None) -> Dict[str,
                     "aliases": sorted(_model_aliases(model_name)),
                     "size_bytes": int(size_bytes) if size_bytes else None,
                     "parameter_billions": parameter_billions,
+                    "active_parameter_billions": _active_parameter_billions_from_model_name(model_name),
                     "capabilities": sorted(capabilities),
                     "family": details.get("family"),
                     "families": _as_list(details.get("families")),
@@ -728,6 +813,7 @@ def _merge_candidate_sources(candidates: Sequence[Dict[str, Any]], installed: Se
         )
         entry["size_bytes"] = size_bytes
         entry["required_ram_bytes"] = _safe_int(entry.get("required_ram_bytes"), 0) or _estimate_required_ram_bytes(size_bytes)
+        entry["active_parameter_billions"] = _active_parameter_billions_from_model_name(model_name)
         if not entry.get("modality"):
             entry["modality"] = "vision" if "vision" in set(entry["capabilities"]) else "text"
         needed = {_normalize_capability(item) for item in required_capabilities if _normalize_capability(item)}
@@ -999,6 +1085,17 @@ def resolve_ollama_model_for_request(
         if not aliases:
             aliases = set(_model_aliases(item.get("model")))
         return bool(_model_aliases(requested) & aliases)
+
+    if family_alias_family(requested):
+        newest = resolve_family_alias(requested, models)
+        if newest is not None:
+            return {
+                "selected_model": newest.get("model"),
+                "requested_model": requested,
+                "reason": "family_alias_resolved",
+                "required_capabilities": sorted(needs),
+                "recommended_downloads": [],
+            }
 
     requested_entry = next((item for item in models if _matches_requested(item)), None)
     if requested_entry and requested_entry.get("runtime_ready"):

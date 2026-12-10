@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional, Sequence
 import requests
 
 from refiner.runtime.env import is_trusted_llm_endpoint
+from refiner.ai.model_inventory import FAMILY_ALIASES, family_alias_family, qwen_generation
 from refiner.llm_providers import (
     LLMError,
     LLMProvider,
@@ -61,6 +62,80 @@ def gail_enabled() -> bool:
 
 def gail_route_direct_requests() -> bool:
     return _env_bool("REFINER_GAIL_ROUTE_DIRECT_REQUESTS", True)
+
+
+# Providers whose models run on the estate's own hardware. Gail reports a
+# llama.cpp endpoint as provider "openai" with an Ollama-style tag
+# (`qwen3.5:9b`), so that combination counts too.
+_SELF_HOSTED_PROVIDERS = frozenset({"ollama", "llamacpp", "llama.cpp", "llama_cpp", "local"})
+
+
+def gail_qwen_family_alias() -> Optional[str]:
+    """Gail family alias that Qwen model picks use, when enabled.
+
+    ``REFINER_GAIL_QWEN_ALIAS=qwen-latest`` makes every self-hosted Qwen pick
+    routed through Gail ask for the newest healthy Qwen generation instead
+    of a fixed version. Off by default: Gail resolves the alias only when
+    its model rotation is enabled.
+    """
+    value = str(os.getenv("REFINER_GAIL_QWEN_ALIAS") or "").strip().lower()
+    return value if family_alias_family(value) == "qwen" else None
+
+
+def is_self_hosted_qwen(provider: Optional[str], model: Optional[str]) -> bool:
+    name = str(model or "").strip().lower()
+    if not name or family_alias_family(name):
+        return False
+    if qwen_generation(name) is None and not name.startswith("qwen"):
+        return False
+    source = str(provider or "").strip().lower()
+    if source in _SELF_HOSTED_PROVIDERS:
+        return True
+    return source == "openai" and ":" in name and "/" not in name
+
+
+def prefer_gail_family_alias(provider: Optional[str], model: Optional[str]) -> Optional[str]:
+    """Replace a self-hosted Qwen model with the Gail family alias when enabled."""
+    alias = gail_qwen_family_alias()
+    if alias and is_self_hosted_qwen(provider, model):
+        return alias
+    return model
+
+
+def gail_family_alias(model: Optional[str]) -> Optional[str]:
+    """The Gail family alias a model name is (``qwen-latest``), else ``None``."""
+    name = str(model or "").strip().lower()
+    if name.endswith(":latest"):
+        name = name[: -len(":latest")]
+    return name if name in FAMILY_ALIASES else None
+
+
+def _completion_from_openai_chat(body: Dict[str, Any], *, alias: str) -> Dict[str, Any]:
+    """Map Gail's OpenAI chat completion body onto its /v1/llm completion shape.
+
+    Gail adds a ``gail`` object with the provider and model that served the
+    request and the routing trace, which Refiner's usage and billing read.
+    """
+    gail = body.get("gail") if isinstance(body.get("gail"), dict) else {}
+    if gail.get("resolved_model") == "degraded_safety" or str(body.get("id") or "").startswith("chatcmpl_degraded_"):
+        raise LLMError(
+            f"Gail has no healthy endpoint for model family alias {alias} and returned a degraded placeholder."
+        )
+    choices = body.get("choices") if isinstance(body.get("choices"), list) else []
+    message = choices[0].get("message") if choices and isinstance(choices[0], dict) else None
+    if not isinstance(message, dict):
+        raise LLMError(f"Gail returned no message for model family alias {alias}.")
+    text = message.get("content")
+    return {
+        "text": text if isinstance(text, str) else "",
+        "provider": gail.get("provider"),
+        "model": gail.get("resolved_model") or body.get("model") or alias,
+        "latency_ms": gail.get("latency_ms"),
+        "request_id": gail.get("request_id"),
+        "trace": gail.get("trace"),
+        "usage": body.get("usage"),
+        "raw": body,
+    }
 
 
 def gail_direct_workflow() -> str:
@@ -353,7 +428,18 @@ class GailProvider(LLMProvider):
             messages=messages,
             context_window=self.get_context_window(),
         )
-        if self.gail_mode == "workflow" or gail_route_direct_requests():
+        alias = gail_family_alias(self.gail_source_model)
+        if alias:
+            data = self._complete_family_alias(
+                alias,
+                messages=messages,
+                max_tokens=max_tokens,
+                system=system,
+                temperature=temperature,
+                timeout=request_timeout,
+                reasoning_effort=reasoning_effort,
+            )
+        elif self.gail_mode == "workflow" or gail_route_direct_requests():
             payload = self._build_completion_payload(
                 messages=messages,
                 max_tokens=max_tokens,
@@ -406,6 +492,45 @@ class GailProvider(LLMProvider):
             _log_token_usage(usage_provider, usage_model, _gail_response_usage(data))
         self.model = response.model or self.model
         return response
+
+    def _complete_family_alias(
+        self,
+        alias: str,
+        *,
+        messages: List[Dict[str, Any]],
+        max_tokens: Optional[int],
+        system: Optional[str],
+        temperature: float,
+        timeout: Optional[int],
+        reasoning_effort: Optional[str],
+    ) -> Dict[str, Any]:
+        """Ask Gail's OpenAI-compatible route for a family alias.
+
+        Only that route resolves aliases: Gail pins the request to a healthy
+        endpoint serving the family's newest generation. No credentials or
+        endpoint are sent, since the alias always means Gail's own
+        self-hosted endpoints.
+        """
+        chat_messages: List[Dict[str, Any]] = []
+        if system:
+            chat_messages.append({"role": "system", "content": system})
+        chat_messages.extend(list(messages or []))
+        payload: Dict[str, Any] = {
+            "request_id": str(uuid.uuid4()),
+            "model": alias,
+            "messages": chat_messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "stream": False,
+        }
+        if reasoning_effort:
+            payload["reasoning"] = {"effort": reasoning_effort}
+        if self.workflow:
+            payload["workflow"] = self.workflow
+        if self.role:
+            payload["role"] = self.role
+        body = self._post_json("/v1/chat/completions", payload, timeout=timeout)
+        return _completion_from_openai_chat(body if isinstance(body, dict) else {}, alias=alias)
 
     def _build_completion_payload(
         self,
@@ -641,7 +766,7 @@ def build_direct_provider(
     return GailProvider(
         mode="direct",
         direct_provider=name,
-        direct_model=model,
+        direct_model=prefer_gail_family_alias(name, model),
         direct_api_key=api_key,
         direct_access_token=access_token,
         provider_base_url=base_url,
@@ -672,7 +797,7 @@ def build_workflow_provider(
         workflow=workflow,
         role=role,
         preferred_provider=preferred_provider,
-        preferred_model=preferred_model,
+        preferred_model=prefer_gail_family_alias(preferred_provider, preferred_model),
         preferred_api_key=preferred_api_key,
         preferred_access_token=preferred_access_token,
         fallback_provider=fallback_provider,
