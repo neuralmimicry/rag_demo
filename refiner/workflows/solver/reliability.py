@@ -141,9 +141,44 @@ def canonical_project_target(
             "validation_report.md",
         }
     )
+    canonical = canonical or _is_build_or_ansible_file(normalized, project_root)
     if canonical or step_type in {"append_file", "replace_in_file"}:
         return normalized, "Canonical project-root target: {}".format(requested)
     return normalized, None
+
+
+#: C/C++ build and source files the extension list above does not name.
+_NATIVE_BUILD_EXTENSIONS = {".cmake", ".cxx", ".hh", ".hxx", ".ipp", ".inl", ".tpp"}
+_NATIVE_BUILD_NAMES = {"cmakelists.txt", "cmakepresets.json", "meson.build", "makefile"}
+_ANSIBLE_EXTENSIONS = {".yml", ".yaml", ".j2"}
+_ANSIBLE_TOP_DIRS = {"roles", "playbooks", "group_vars", "host_vars", "inventory", "inventories"}
+
+
+def _is_build_or_ansible_file(normalized: str, project_root: str) -> bool:
+    """Build files and Ansible content belong in the tree, never the solver workspace.
+
+    A new playbook or CMakeLists.txt redirected into the solver output
+    directory is invisible to the build and to the commit, so the change
+    looks done while the repository is unchanged.
+    """
+    basename = os.path.basename(normalized).lower()
+    extension = os.path.splitext(basename)[1]
+    if basename in _NATIVE_BUILD_NAMES or extension in _NATIVE_BUILD_EXTENSIONS:
+        return True
+    if extension not in _ANSIBLE_EXTENSIONS:
+        return False
+    parts = [part for part in normalized.split("/") if part]
+    if any(part in _ANSIBLE_TOP_DIRS for part in parts[:-1]):
+        return True
+    directory = os.path.dirname(normalized)
+    root = os.path.abspath(project_root)
+    while True:
+        candidate = os.path.join(root, directory) if directory else root
+        if os.path.isfile(os.path.join(candidate, "ansible.cfg")):
+            return True
+        if not directory:
+            return False
+        directory = os.path.dirname(directory)
 
 
 def terminate_process_tree(process: subprocess.Popen, *, grace_seconds: float = 3.0) -> None:

@@ -106,6 +106,49 @@ class CommandPolicyDecision:
     env: Dict[str, str] = field(default_factory=dict)
 
 
+_ANSIBLE_INVENTORY_FLAGS = {"-i", "--inventory", "--inventory-file"}
+
+
+def _is_ansible_syntax_check(argv: List[str]) -> bool:
+    """``ansible-playbook --syntax-check`` with nothing but inventory and playbooks.
+
+    A syntax check parses playbooks and roles and never connects to a host,
+    so it is verification.  Every other ``ansible-playbook`` invocation stays
+    "general" (blocked in strict mode), and so does a syntax check carrying
+    any other option, such as a vault password script or extra variables.
+    The inventory must be an inline host list (``-i localhost,``): an
+    inventory file could be an executable script.
+    """
+    if "--syntax-check" not in argv[1:]:
+        return False
+    expect_value = False
+    for token in argv[1:]:
+        if expect_value:
+            expect_value = False
+            if not token.endswith(","):
+                return False
+            continue
+        if token == "--syntax-check":
+            continue
+        if token in _ANSIBLE_INVENTORY_FLAGS:
+            expect_value = True
+            continue
+        if token.startswith(("--inventory=", "--inventory-file=")):
+            if not token.endswith(","):
+                return False
+            continue
+        if token.startswith("-"):
+            return False
+    return not expect_value
+
+
+def _is_offline_ansible_lint(argv: List[str]) -> bool:
+    """``ansible-lint --offline`` only: no dependency installs and no file rewrites."""
+    if "--offline" not in argv[1:]:
+        return False
+    return not any(token.startswith(("--fix", "--write")) for token in argv[1:])
+
+
 def _categorize_command(executable: str, argv: List[str]) -> str:
     if executable == "git":
         if len(argv) > 1 and argv[1] in _READ_ONLY_GIT_SUBCOMMANDS:
@@ -126,6 +169,10 @@ def _categorize_command(executable: str, argv: List[str]) -> str:
         return "python"
 
     if executable in {"npm", "pnpm", "yarn"}:
+        # ``npm test`` is the repository's own test entry point; without this
+        # it fell through to "node" and strict mode blocked every Node suite.
+        if len(argv) > 1 and argv[1] == "test":
+            return "verification"
         if len(argv) > 1 and argv[1] in {"test", "run"}:
             if len(argv) > 2 and argv[2] in {"test", "lint", "typecheck", "check", "build", "dev", "start", "preview"}:
                 return "verification"
@@ -156,7 +203,14 @@ def _categorize_command(executable: str, argv: List[str]) -> str:
     if executable in {
         "cc", "gcc", "clang", "c++", "g++", "clang++", "cmake", "make",
         "ninja", "kotlinc", "kotlin", "gradle", "gradlew", "mvn", "mvnw",
+        "ctest",
     }:
+        return "verification"
+
+    if executable == "ansible-playbook" and _is_ansible_syntax_check(argv):
+        return "verification"
+
+    if executable == "ansible-lint" and _is_offline_ansible_lint(argv):
         return "verification"
 
     if executable in _PACKAGE_MANAGERS:
