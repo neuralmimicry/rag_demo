@@ -190,3 +190,17 @@ def test_run_nmstt_gesture_plan_uses_dedicated_endpoint(monkeypatch):
     assert calls["payload"]["motion_style"] == "bsl"
     assert isinstance(payload, dict)
     assert payload["gesture_mode"] == "bsl"
+
+
+@pytest.mark.skipif(not HAS_REAL_FLASK, reason="Flask integration tests require a real Flask runtime")
+def test_stt_server_session_sends_the_nmstt_token(monkeypatch):
+    """nmstt needs X-STT-Token on a non-loopback bind (ExecPlan G7)."""
+    monkeypatch.setattr(refiner_web, "STT_SERVER_TOKEN", "nmstt-token-0123456789")
+    monkeypatch.setattr(refiner_web._STT_SERVER_SESSION_LOCAL, "session", None, raising=False)
+    session = refiner_web._stt_server_session()
+    assert session.headers.get("X-STT-Token") == "nmstt-token-0123456789"
+    assert refiner_web._stt_server_session() is session
+
+    monkeypatch.setattr(refiner_web, "STT_SERVER_TOKEN", "")
+    monkeypatch.setattr(refiner_web._STT_SERVER_SESSION_LOCAL, "session", None)
+    assert "X-STT-Token" not in refiner_web._stt_server_session().headers
