@@ -366,6 +366,9 @@ STT_PREPROCESS_ARGS = (os.getenv("REFINER_STT_PREPROCESS_ARGS") or "{input} {out
 STT_PREPROCESS_EXT = (os.getenv("REFINER_STT_PREPROCESS_EXT") or ".wav").strip()
 STT_LANG_DEFAULT = (os.getenv("REFINER_STT_LANG") or "en-GB").strip()
 STT_SERVER_URL = (os.getenv("REFINER_STT_SERVER_URL") or "").strip()
+# nmstt's NMSTT_API_TOKEN, sent as X-STT-Token on every call to the STT server.
+# nmstt refuses unauthenticated calls on a non-loopback bind (ExecPlan G7).
+STT_SERVER_TOKEN = (os.getenv("REFINER_STT_SERVER_TOKEN") or "").strip()
 
 
 def _resolve_stt_backend(raw_backend: Optional[str], stt_server_url: str) -> str:
@@ -12453,6 +12456,9 @@ def _stt_server_session() -> requests.Session:
     )
     session.mount("http://", adapter)
     session.mount("https://", adapter)
+    if STT_SERVER_TOKEN:
+        # This session only ever talks to STT_SERVER_URL.
+        session.headers["X-STT-Token"] = STT_SERVER_TOKEN
     _STT_SERVER_SESSION_LOCAL.session = session
     return session
 

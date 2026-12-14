@@ -282,6 +282,8 @@ Recommended backend env:
 For the split Continuum deployment, point `REFINER_STT_SERVER_URL` at the tenant service:
 `http://nmstt.nmstt.svc.cluster.local:7079`.
 
+nmstt on a non-loopback bind needs its `NMSTT_API_TOKEN`. Set the same value in `REFINER_STT_SERVER_TOKEN`; Refiner sends it as `X-STT-Token`. When it is unset, Refiner sends no token, which works only against a loopback nmstt.
+
 Privacy-safe STT learning (optional, enabled by default):
 - `REFINER_STT_LEARNING_ENABLED=1`
 - `REFINER_STT_KB_LOCAL_PATHS=${NM_LOCAL_REPO_ROOT}.ai-website`
