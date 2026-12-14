@@ -15,7 +15,7 @@ import re
 import time
 import uuid
 from email.utils import parsedate_to_datetime
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import requests
 
@@ -32,6 +32,12 @@ from refiner.llm_providers import (
     _http_post,
     _log_token_usage,
     _request_billing_context,
+)
+from refiner.llm_providers import _LLMRequestObserver, _resolve_billing_metadata
+from refiner.ai.specialists.gail_capabilities import (
+    ModelCapabilities,
+    cached_model_cards,
+    capabilities_for_model,
 )
 
 
@@ -558,6 +564,25 @@ class GailProvider(LLMProvider):
         }
 
     def get_context_window(self) -> int:
+        """The context window of the model(s) this provider asks Gail for.
+
+        Gail advertises ``context_window_tokens`` per model in its model
+        listing.  The advertised window of the requested model wins (the
+        smallest one when a fallback model or the last routed model also
+        applies); a model Gail does not describe uses the configured
+        ``REFINER_GAIL_CONTEXT_WINDOW`` / ``GAIL_CONTEXT_WINDOW``.  Assuming a
+        window larger than the routed model's made Gail cut every solver
+        prompt to its 2,048-token floor (28 Nov 2026), so the smaller value
+        always wins.
+        """
+        configured = self._configured_context_window()
+        advertised = self.advertised_context_window()
+        if advertised is None:
+            return configured
+        return advertised
+
+    @staticmethod
+    def _configured_context_window() -> int:
         return max(
             4096,
             _env_int(
@@ -565,6 +590,228 @@ class GailProvider(LLMProvider):
                 _env_int("GAIL_CONTEXT_WINDOW", 128000),
             ),
         )
+
+    def _requested_models(self) -> List[Tuple[Optional[str], str]]:
+        """``(provider, model)`` pairs Gail may route this provider's requests to.
+
+        Mirrors the routing fields the request payload actually carries, so a
+        workflow request whose provider hints are dropped counts as
+        ``gail-auto`` (any model in Gail's pool).
+        """
+        pairs: List[Tuple[Optional[str], str]] = []
+        if self.gail_mode == "workflow" or gail_route_direct_requests():
+            payload = self._build_completion_payload(
+                messages=[],
+                max_tokens=None,
+                temperature=0.0,
+                system=None,
+                timeout=None,
+                reasoning_effort=None,
+            )
+            primary = (payload.get("preferred_provider"), payload.get("preferred_model"))
+            fallback = (payload.get("fallback_provider"), payload.get("fallback_model"))
+        else:
+            primary = (self.gail_source_provider, self.gail_source_model)
+            fallback = (None, None)
+        primary_model = str(primary[1] or "").strip()
+        pairs.append((primary[0], primary_model) if primary_model else (None, "gail-auto"))
+        fallback_model = str(fallback[1] or "").strip()
+        if fallback_model:
+            pairs.append((fallback[0], fallback_model))
+        return pairs
+
+    def model_capabilities(self) -> Tuple[List[ModelCapabilities], bool]:
+        """Advertised capabilities of the requested models, and whether all are described."""
+        cards = cached_model_cards(self.gail_base_url, self.gail_api_token)
+        if not cards:
+            return [], False
+        found: List[ModelCapabilities] = []
+        all_described = True
+        for provider, model in self._requested_models():
+            caps = capabilities_for_model(cards, model, provider=provider)
+            if caps is None:
+                all_described = False
+            else:
+                found.append(caps)
+        routed = str(self.model or "").strip()
+        if routed and routed != "gail" and all(routed != caps.model for caps in found):
+            # The model Gail last routed to is an observation, not a request:
+            # it narrows the window when described and is ignored otherwise.
+            caps = capabilities_for_model(cards, routed)
+            if caps is not None:
+                found.append(caps)
+        return found, all_described
+
+    def advertised_context_window(self) -> Optional[int]:
+        """The smallest window Gail advertises for the requested models, if any."""
+        found, all_described = self.model_capabilities()
+        windows = [caps.context_window_tokens for caps in found if caps.context_window_tokens]
+        if not windows:
+            return None
+        if not all_described:
+            # A requested model Gail does not describe keeps the configured window.
+            windows.append(self._configured_context_window())
+        return min(windows)
+
+    def supports_native_tools(self) -> bool:
+        """True when Gail advertises native tool calls for every model it may route to."""
+        found, all_described = self.model_capabilities()
+        return bool(found) and all_described and all(caps.native_tools for caps in found)
+
+    def complete_with_tools(
+        self,
+        messages: List[Dict[str, Any]],
+        tools: List[Dict[str, Any]],
+        *,
+        max_tokens: Optional[int] = None,
+        temperature: float = 0.2,
+        system: Optional[str] = None,
+        timeout: Optional[int] = None,
+        reasoning_effort: Optional[str] = None,
+        tool_choice: Any = "auto",
+        session_key: Optional[str] = None,
+    ) -> LLMResponse:
+        """One turn of a native tool conversation through Gail.
+
+        Sends OpenAI ``tools`` as Gail ``extensions`` on the same routed
+        request ``predict`` uses (workflow/role routing, preferred and
+        fallback models, adaptive-backoff retries).  Assistant messages may
+        carry ``tool_calls`` and results go back as ``role: "tool"``
+        messages.  The reply's ``tool_calls`` are in ``response.raw``.  Use
+        only when :meth:`supports_native_tools` is true: an older Gail turns
+        tools into a prompt hint and drops ``tool`` messages.
+        """
+        self._wait_for_gap()
+        observer = _LLMRequestObserver.begin(
+            self.name,
+            messages,
+            system,
+            max_tokens=max_tokens,
+            reasoning_effort=reasoning_effort,
+        )
+        provider_billing = getattr(self, "billing_metadata", None)
+        provider_billing_map = getattr(self, "billing_metadata_map", None)
+        if not provider_billing_map and provider_billing:
+            provider_billing_map = {str(self.name or "").strip().lower(): provider_billing}
+        with _request_billing_context(metadata=provider_billing, billing_map=provider_billing_map):
+            try:
+                response = self._complete_with_tools_impl(
+                    messages,
+                    tools,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    system=system,
+                    timeout=timeout,
+                    reasoning_effort=reasoning_effort,
+                    tool_choice=tool_choice,
+                    session_key=session_key,
+                )
+            except Exception as exc:
+                observer.failure(
+                    provider=self.name,
+                    model=self.model,
+                    exc=exc,
+                    billing_metadata=_resolve_billing_metadata(
+                        self.name,
+                        fallback=getattr(self, "billing_metadata", None),
+                        billing_map=getattr(self, "billing_metadata_map", None),
+                    ),
+                )
+                raise
+        observer.success(
+            provider=response.provider or self.name,
+            model=response.model or self.model,
+            billing_metadata=_resolve_billing_metadata(
+                response.provider or self.name,
+                fallback=getattr(self, "billing_metadata", None),
+                billing_map=getattr(self, "billing_metadata_map", None),
+            ),
+        )
+        return response
+
+    def _complete_with_tools_impl(
+        self,
+        messages: List[Dict[str, Any]],
+        tools: List[Dict[str, Any]],
+        *,
+        max_tokens: Optional[int],
+        temperature: float,
+        system: Optional[str],
+        timeout: Optional[int],
+        reasoning_effort: Optional[str],
+        tool_choice: Any,
+        session_key: Optional[str],
+    ) -> LLMResponse:
+        request_timeout = gail_request_timeout(timeout)
+        # Tool definitions and earlier tool calls are prompt tokens too.
+        sizing_parts = [system or "", json.dumps(tools, separators=(",", ":"))]
+        for message in messages or []:
+            if isinstance(message, dict) and message.get("tool_calls"):
+                sizing_parts.append(json.dumps(message["tool_calls"], separators=(",", ":")))
+        max_tokens = bound_output_tokens_for_context(
+            max_tokens,
+            system="\n".join(sizing_parts),
+            messages=messages,
+            context_window=self.get_context_window(),
+        )
+        extensions: Dict[str, Any] = {"tools": list(tools or []), "tool_choice": tool_choice}
+        if session_key:
+            extensions["prompt_cache_key"] = str(session_key)
+        if self.gail_mode == "workflow" or gail_route_direct_requests():
+            payload = self._build_completion_payload(
+                messages=messages,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                system=system,
+                timeout=request_timeout,
+                reasoning_effort=reasoning_effort,
+            )
+            path = "/v1/llm/complete"
+        else:
+            payload = {
+                "request_id": str(uuid.uuid4()),
+                "provider": self.gail_source_provider,
+                "model": self.gail_source_model,
+                "api_key": self.gail_source_api_key,
+                "access_token": self.gail_source_access_token,
+                "base_url": self.gail_source_base_url,
+                "messages": list(messages or []),
+                "system": system,
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+                "timeout_seconds": request_timeout,
+                "reasoning_effort": reasoning_effort,
+            }
+            path = "/v1/llm/direct-complete"
+        payload["extensions"] = extensions
+        data = self._post_json(path, payload, timeout=request_timeout)
+        if not isinstance(data, dict):
+            data = {"raw": data}
+        response = LLMResponse(
+            text=str(data.get("text") or ""),
+            raw=data,
+            latency_ms=_optional_int(data.get("latency_ms")),
+            provider=str(data.get("provider") or self.gail_source_provider),
+            model=str(data.get("model") or self.gail_source_model or self.model),
+        )
+        selected_billing = self._billing_metadata_for_provider(response.provider)
+        if selected_billing:
+            self.billing_metadata = dict(selected_billing)
+        usage_provider = response.provider or self.gail_source_provider
+        usage_model = response.model or self.gail_source_model or self.model
+        local_billing = _gail_selected_local_billing(data)
+        if local_billing:
+            # Same rule as ``_predict_impl``: a self-hosted endpoint consumed
+            # no platform credential, so the usage is not chargeable.
+            with _request_billing_context(
+                metadata=local_billing,
+                billing_map={str(usage_provider or "").strip().lower(): local_billing},
+            ):
+                _log_token_usage(usage_provider, usage_model, _gail_response_usage(data))
+        else:
+            _log_token_usage(usage_provider, usage_model, _gail_response_usage(data))
+        self.model = response.model or self.model
+        return response
 
     def _post_json(self, path: str, payload: Dict[str, Any], *, timeout: Optional[int]) -> Dict[str, Any]:
         url = f"{self.gail_base_url}{path}"

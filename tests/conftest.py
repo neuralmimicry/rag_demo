@@ -171,3 +171,9 @@ except Exception:  # pragma: no cover
     mpl.close = close
     mpl.subplots = subplots
     sys.modules['matplotlib.pyplot'] = mpl
+
+# GailProvider asks Gail's model listing for the routed model's context window
+# and tool support (refiner/ai/specialists/gail_capabilities.py).  Tests that
+# exercise it turn it on explicitly with a fake listing; everything else stays
+# offline and uses the configured window.
+os.environ.setdefault("REFINER_GAIL_MODEL_CAPABILITIES", "0")

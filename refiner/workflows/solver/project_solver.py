@@ -57,6 +57,15 @@ from refiner.web_research import (
 )
 from refiner.skills_engine import build_skill_context, format_skill_directives
 from refiner.refiner_ai_orchestration import build_workflow_provider, describe_provider, provider_log_summary
+from refiner.workflows.solver.agent_loop import run_agent_executor, solver_executor_mode
+from refiner.workflows.solver.verification import (
+    pytest_targets_non_python,
+    pytest_usage_error,
+    repo_aware_acceptance_steps,
+    retarget_non_python_pytest,
+    retarget_non_python_pytest_steps,
+    strip_unrecognized_pytest_args,
+)
 from refiner.workflows.solver.reliability import (
     canonical_project_target,
     command_spec_from_step,
@@ -3638,6 +3647,8 @@ def _is_behavior_test_command(command: str) -> bool:
         "dart test",
         "rspec",
         "phpunit",
+        "ctest",
+        "meson test",
     )
     if any(marker in normalized for marker in behavior_markers):
         return True
@@ -10165,6 +10176,7 @@ def _plan_local_recovery(
     result: Dict[str, Any],
     workspace: str,
     venv_path: Optional[str],
+    project_root: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     text = ((result.get("stdout") or "") + "\n" + (result.get("stderr") or "")).lower()
     recovery: Dict[str, Any] = {"reason": "", "commands": []}
@@ -10193,6 +10205,35 @@ def _plan_local_recovery(
         else os.path.abspath(os.path.join(workspace, failure_workdir))
     )
     is_pytest_command = bool(_coerce_pytest_command(command))
+
+    if is_pytest_command:
+        # pytest cannot collect C++, Rust or JavaScript sources: it exits 4
+        # and the old recovery retried the same command (with --lf) until the
+        # iterations ran out.  Use the files' own toolchain instead.
+        if pytest_targets_non_python(command):
+            retarget = retarget_non_python_pytest(
+                command,
+                project_root=project_root or workspace,
+                workdir=failure_workdir_abs,
+                python_executable=python_exec,
+            )
+            recovery["reason"] = "pytest pointed at non-Python files; using their own toolchain"
+            recovery["commands"] = [
+                {"command": shlex.join(step.argv), "workdir": step.workdir}
+                for step in (retarget.commands if retarget else [])
+                if step.argv
+            ]
+            recovery["no_retry"] = True
+            return recovery
+        stripped = strip_unrecognized_pytest_args(
+            command,
+            (result.get("stdout") or "") + "\n" + (result.get("stderr") or ""),
+        )
+        if stripped:
+            recovery["reason"] = "pytest rejected an option (plugin not installed); retrying without it"
+            recovery["commands"] = [{"command": stripped, "workdir": failure_workdir}]
+            recovery["no_retry"] = True
+            return recovery
 
     if python_signals and (".venv/bin/python" in command or ".venv\\scripts\\python" in command.lower()):
         venv_candidate = os.path.join(workspace, ".venv", "bin", "python")
@@ -10336,7 +10377,12 @@ def _plan_local_recovery(
         recovery["commands"] = [f"{pip_cmd} install -U pipenv", "pipenv install --dev"]
         return recovery
 
-    if is_pytest_command and ("failed" in text or "error" in text) and "--lf" not in command:
+    if (
+        is_pytest_command
+        and ("failed" in text or "error" in text)
+        and "--lf" not in command
+        and not pytest_usage_error(result.get("exit_code"), text)
+    ):
         recovery["reason"] = "pytest failure; retry last failed tests"
         recovery["commands"] = [command + " --lf"]
         return recovery
@@ -10410,6 +10456,7 @@ def _plan_local_recovery_steps(
             result=failure,
             workspace=workspace_root,
             venv_path=venv_path,
+            project_root=project_root,
         )
         if not recovery:
             continue
@@ -10452,7 +10499,7 @@ def _plan_local_recovery_steps(
         retry_key = (retry_cmd, retry_workdir)
         has_recovery_commands = bool(commands)
         deterministic_failure = _is_deterministic_recovery_failure(failure)
-        allow_retry = True
+        allow_retry = not recovery.get("no_retry")
         if has_recovery_commands and deterministic_failure:
             allow_retry = False
             actions_log.append(
@@ -11850,6 +11897,11 @@ def run_project_solver(
         workspace_root=solver_workspace,
         max_steps=4,
     )
+    acceptance_steps = repo_aware_acceptance_steps(
+        acceptance_steps,
+        project_root,
+        actions_log=actions_log,
+    )
     starter_template_context = build_starter_template_context(project_root, language_info)
     if starter_template_context:
         actions_log.append("Starter template guidance attached for an incomplete project shape.")
@@ -12217,6 +12269,51 @@ def run_project_solver(
         defer_source = False
         last_iteration = start_iteration - 1
         iteration = start_iteration
+        if solver_executor_mode() == "agent" and total_steps_applied >= max_steps:
+            _record_action("Max steps reached; stopping iterations.", source_actions_log)
+            iteration = max_iterations + 1
+        elif solver_executor_mode() == "agent":
+            # SOLVER_EXECUTOR=agent: an observe-act tool loop replaces the
+            # batch plan/apply/re-plan iterations for this source
+            # (refiner/workflows/solver/agent_loop.py).
+            last_iteration, agent_steps, agent_failure = run_agent_executor(
+                source=source,
+                iteration=iteration,
+                max_iterations=max_iterations,
+                provider=planner_provider,
+                explore_provider=researcher_provider,
+                llm_params=planner_params,
+                provider_name=llm_provider,
+                project_root=project_root,
+                solver_workspace=solver_workspace,
+                allowed_roots=allowed_roots,
+                allow_run=allow_run,
+                prefer_workspace_new_files=prefer_workspace_new_files,
+                actions_log=actions_log,
+                applied_steps=source_applied_steps,
+                hallucination_log=source_hallucinations,
+                dataset_summary=dataset_summary,
+                eval_info=eval_info,
+                command_trust_store=command_trust_store,
+                requirements_register_list=requirements_register_list,
+                required_ids=source_required_ids,
+                requires_code=source_requires_code,
+                all_plans=all_plans,
+                max_steps_remaining=max_steps - total_steps_applied,
+                emit_progress=_emit_progress,
+                repo_index=repo_index,
+                unresolved_failures=unresolved_failures,
+                behavior_test_evidence_by_source=behavior_test_evidence_by_source,
+                selected_verification_commands=selected_verification_commands,
+                progress_tracker=progress_tracker,
+                progress_last_id_by_source=progress_last_id_by_source,
+                agentic_workflow=agentic_workflow,
+                solver_episode_store=solver_episode_store,
+            )
+            total_steps_applied += agent_steps
+            if agent_failure:
+                planner_failure = agent_failure
+            iteration = max_iterations + 1
         while iteration <= max_iterations:
             last_iteration = iteration
             if total_steps_applied >= max_steps:
@@ -13830,6 +13927,11 @@ def run_project_solver(
                 _record_action("Max steps reached; stopping iterations.", source_actions_log)
                 break
 
+            plan_steps = retarget_non_python_pytest_steps(
+                plan_steps,
+                project_root=project_root,
+                record=lambda message: _record_action(message, source_actions_log),
+            )
             iteration_steps_applied = 0
             iteration_unresolved_start = len(unresolved_failures)
             replan_due_to_verification = False
