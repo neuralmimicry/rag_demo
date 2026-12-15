@@ -41,7 +41,7 @@ import logging
 import re
 import threading
 
-from refiner.refiner_ai_model_inventory import resolve_ollama_model_for_request
+from refiner.refiner_ai_model_inventory import family_alias_family, resolve_ollama_model_for_request
 from refiner.runtime.env import is_trusted_llm_endpoint
 
 logger = logging.getLogger(__name__)
@@ -2564,7 +2564,10 @@ class OllamaProvider(LLMProvider):
         
         if system:
             prompt = f"System: {system}\n" + prompt
-        requested_model = self.model
+        # A family alias (qwen-latest) is resolved again on every request, so
+        # the provider follows newer installed generations instead of
+        # keeping the model it first resolved to.
+        requested_model = getattr(self, "_family_alias", None) or self.model
         resolution = resolve_ollama_model_for_request(
             requested_model,
             prompt_text=f"{system or ''}\n{prompt}",
@@ -2578,7 +2581,15 @@ class OllamaProvider(LLMProvider):
                 f"Ollama model {requested_model} is not safely available locally and auto-pull is disabled."
                 f"{recommendation_text}"
             )
-        if selected_model != requested_model:
+        if family_alias_family(requested_model):
+            # Keep the alias even when no family member is ready and an
+            # ordinary fallback serves this request.
+            self._family_alias = requested_model
+        if resolution.get("reason") == "family_alias_resolved":
+            if selected_model != self.model:
+                logger.info("Ollama model family alias %s resolved to %s.", requested_model, selected_model)
+            self.model = selected_model
+        elif selected_model != requested_model:
             logger.warning(
                 "Ollama model %s is not safely available locally; using installed fallback %s (%s).",
                 requested_model,
@@ -2661,10 +2672,21 @@ class OllamaProvider(LLMProvider):
                     if match:
                         return int(match.group(1))
                 
-                # 2. Check model info
+                # 2. Check model info. Ollama prefixes the key with the GGUF
+                # architecture: llama.context_length, qwen35.context_length,
+                # qwen4exp.context_length.
                 model_info = data.get("model_info", {})
                 if model_info:
                     ctx = model_info.get("llama.context_length") or model_info.get("context_length")
+                    if not ctx:
+                        arch = str(model_info.get("general.architecture") or "").strip()
+                        if arch:
+                            ctx = model_info.get(f"{arch}.context_length")
+                    if not ctx:
+                        ctx = next(
+                            (value for key, value in model_info.items() if str(key).endswith(".context_length")),
+                            None,
+                        )
                     if ctx:
                         return int(ctx)
         except Exception:
@@ -2678,7 +2700,10 @@ class OllamaProvider(LLMProvider):
             return 128000
         if "mistral" in m:
             return 32768
-            
+        if "qwen" in m:
+            # Qwen 2.5 and later hold at least 32k tokens (Qwen4: 1M).
+            return 32768
+
         return super().get_context_window()
 
 
