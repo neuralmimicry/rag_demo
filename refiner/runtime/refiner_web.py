@@ -72,6 +72,7 @@ from refiner.mcp_client import MCPClient, MCPServerConfig, MCPServerStore, Postg
 from refiner.nmchain_client import NmChainClient, NmChainError
 from refiner.customers_client import CustomersClient, CustomersServiceError
 from refiner.billing_client import BillingClient, BillingServiceError
+from refiner.day2day_client import Day2DayVoiceBridge, forward_if_addressed
 from refiner.capabilities import get_capabilities, capability_summary, select_skills, format_skill_brief
 from refiner.runtime.llm_access import (
     accessible_configured_llm_provider as _accessible_configured_llm_provider,
@@ -353,6 +354,8 @@ VOICE_ALLOW_TOKENS_WITH_SIGNATURE = _env_flag("REFINER_VOICE_ALLOW_TOKENS_WITH_S
 VOICE_VERIFY_ALEXA = _env_flag("REFINER_VOICE_VERIFY_ALEXA", False)
 VOICE_VERIFY_GOOGLE = _env_flag("REFINER_VOICE_VERIFY_GOOGLE", False)
 VOICE_ALLOW_NETWORK = _env_flag("REFINER_VOICE_ALLOW_NETWORK", False)
+# Turns that start with "Athena" go to Day2Day (home and company assistant).
+DAY2DAY_VOICE = Day2DayVoiceBridge.from_env()
 STT_PUBLIC = _env_flag("REFINER_STT_PUBLIC", False)
 STT_TOKEN = (os.getenv("REFINER_STT_TOKEN") or "").strip()
 STT_COMMAND = (os.getenv("REFINER_STT_COMMAND") or "").strip()
@@ -15880,6 +15883,10 @@ def api_voice_alexa() -> Response:
     text = _extract_alexa_text(payload)
     if not text:
         return _alexa_response("Sorry, I didn't catch that. What should I capture?", end_session=False)
+    athena_reply = forward_if_addressed(DAY2DAY_VOICE, user, text, "alexa")
+    if athena_reply is not None:
+        _audit_event("voice_day2day", actor=user, status="success", details={"source": "alexa"})
+        return _alexa_response(athena_reply, end_session=True)
     aaron_result = _voice_aaron_assist(user, text=text, channel="alexa")
     if aaron_result.get("wake_detected"):
         if aaron_result.get("error"):
@@ -15932,6 +15939,10 @@ def api_voice_google() -> Response:
     text = _extract_google_text(payload)
     if not text:
         return _google_response("Sorry, I didn't catch that. What should I capture?")
+    athena_reply = forward_if_addressed(DAY2DAY_VOICE, user, text, "google_home")
+    if athena_reply is not None:
+        _audit_event("voice_day2day", actor=user, status="success", details={"source": "google"})
+        return _google_response(athena_reply)
     aaron_result = _voice_aaron_assist(user, text=text, channel="google_home")
     if aaron_result.get("wake_detected"):
         if aaron_result.get("error"):

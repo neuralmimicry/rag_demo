@@ -140,6 +140,15 @@ Optional channel bridge environment variables:
 - `REFINER_TELEGRAM_WEBHOOK_SECRET` (header check: `X-Telegram-Bot-Api-Secret-Token`)
 - `REFINER_WHATSAPP_VERIFY_TOKEN` (Meta webhook verification token)
 
+#### Athena (Day2Day) on Alexa and Google Home
+
+Refiner stays the one public voice skill. A verified Alexa or Google turn that starts with "Athena" ("Alexa, ask Refiner: Athena, when is bin day?") is forwarded server to server to Day2Day's `POST /api/voice/turn`, and Day2Day's reply is spoken back. Every other turn goes to Aaron or the capture inbox as before. Day2Day maps the Refiner username to one of its logins through its `[[voice.links]]` config, and it gives a holding reply for anything that takes longer than about six seconds.
+
+- `REFINER_DAY2DAY_URL`: Day2Day base URL. Leave it unset to switch the bridge off.
+- `REFINER_DAY2DAY_TOKEN`: the service token. Day2Day keeps only its SHA-256 (`[voice] token_sha256`).
+- `REFINER_DAY2DAY_WAKE_WORDS` (default `athena`): comma-separated wake words.
+- `REFINER_DAY2DAY_TIMEOUT` (default `7`, capped at 7.5): seconds to wait for Day2Day.
+
 With first-arrival dedupe enabled, if the same user submits the same Aaron prompt across multiple channels inside the configured window, only the first channel receives the substantive reply; later channels get a suppressed-delivery response to avoid repeated answers.
 
 When `REFINER_CUSTOMERS_API_BASE` is configured, the auth/profile/voice-token routes above are proxied to Customers so the public contract remains stable while the identity implementation lives in the separate service.
