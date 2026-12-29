@@ -3312,6 +3312,12 @@ def _build_project_solver_job_payload(
     return job_payload
 
 
+# Structured plans come from reasoning models that think before they write the
+# JSON. 900 tokens ended every Qwen4 attempt mid-thought, so Gail exhausted
+# each provider and returned its degraded fallback instead of a plan.
+STRUCTURED_PLAN_MAX_TOKENS = 8192
+
+
 def _structured_project_plan(
     deps: AssistantPipelineDependencies,
     *,
@@ -3427,7 +3433,7 @@ def _structured_project_plan(
             messages=[{"role": "user", "content": deps.json_dumps(user_text)}],
             system=system_builder(decision),
             temperature=payload.get("temperature", 0.2),
-            max_tokens=payload.get("max_tokens", 900),
+            max_tokens=payload.get("max_tokens", STRUCTURED_PLAN_MAX_TOKENS),
             reasoning_effort=reasoning_effort,
         )
         trace.record_span(

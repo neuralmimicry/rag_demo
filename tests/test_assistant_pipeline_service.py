@@ -1087,6 +1087,7 @@ def test_execution_plan_uses_governed_prompt_and_builds_job_payload() -> None:
     )
 
     request_payload = json.loads(provider.calls[0]["messages"][0]["content"])
+    assert provider.calls[0]["max_tokens"] == assistant_service.STRUCTURED_PLAN_MAX_TOKENS
     assert request_payload["constraints"]["verification"] == "required"
     assert request_payload["reference_patterns"][0]["project_name"] == "Gate Keeper"
     assert result.payload["project_name"] == "Release Stabiliser"
