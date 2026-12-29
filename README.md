@@ -180,6 +180,15 @@ RAG indexes are stored per user under `job_data/rag/` and only accept file paths
 - `REFINER_RAG_MAX_DOCS` (default 60)
 - `REFINER_RAG_MAX_DOC_BYTES` (default 600000)
 
+#### Research feeds (trading research index)
+Gail's trading advisor queries an index named `crypto`. Gail creates it with a one-line placeholder, and the backend server (`main()`) keeps it filled from public sources whose terms allow automated use: the alternative.me Crypto Fear & Greed Index, Federal Reserve Board and ECB press releases, CFTC press and enforcement releases, and the Bitcoin Optech newsletter. Each item becomes one dated document (title, short summary, link); nothing is republished, no paid API is used and no route is added. The refresher writes only to indexes that hold Gail's placeholder or its own earlier output, or to a missing index for a listed owner, and never overwrites a user's own index. It republishes only when the content changes and keeps the newest few `feeds-*` versions.
+- `REFINER_RESEARCH_FEEDS_ENABLED` (default `1`)
+- `REFINER_RESEARCH_FEEDS_INDEX` (default `crypto`)
+- `REFINER_RESEARCH_FEEDS_OWNERS` (comma list; owners whose index is created if missing. Owners with an existing placeholder are found automatically)
+- `REFINER_RESEARCH_FEEDS_INTERVAL_SECONDS` (default 1800, minimum 300)
+- `REFINER_RESEARCH_FEEDS_RETENTION_DAYS` (default 14), `REFINER_RESEARCH_FEEDS_MAX_ITEMS` (default 300), `REFINER_RESEARCH_FEEDS_KEEP_VERSIONS` (default 3)
+- `REFINER_RESEARCH_FEEDS_SOURCES` (JSON list of `{"id", "kind": "rss"|"fear_greed", "url", "publisher", "terms", "label"}` replacing the defaults; check each source's terms first)
+
 ### MCP (Model Context Protocol)
 - `POST /api/mcp/servers` — register an MCP server (admin only).
 - `GET /api/mcp/servers` — list MCP servers (admin only).

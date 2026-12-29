@@ -525,6 +525,37 @@ class PostgresRagMetadataStore:
                 )
         return audit_id
 
+    def delete_collection_versions(self, owner: str, name: str, version_ids: Iterable[str]) -> int:
+        """Delete superseded versions of one collection; the active version is never deleted.
+
+        Documents and chunks of a deleted version go with it (ON DELETE CASCADE).
+        Returns the number of version rows removed.
+        """
+
+        owner = clamp_text(owner, max_length=128)
+        name = clamp_text(name, max_length=128)
+        wanted = [clamp_text(item, max_length=128) for item in version_ids or []]
+        wanted = [item for item in dict.fromkeys(wanted) if item]
+        if not owner or not name or not wanted:
+            return 0
+        removed = 0
+        with self.store.pool.connection() as conn:
+            with conn.transaction():
+                active_row = conn.execute(
+                    "SELECT active_version_id FROM nm_rag_collections WHERE owner = %s AND name = %s",
+                    (owner, name),
+                ).fetchone()
+                active_version_id = str((active_row or {}).get("active_version_id") or "").strip()
+                for version_id in wanted:
+                    if version_id == active_version_id:
+                        continue
+                    deleted = conn.execute(
+                        "DELETE FROM nm_rag_collection_versions WHERE version_id = %s AND owner = %s AND name = %s",
+                        (version_id, owner, name),
+                    )
+                    removed += int(getattr(deleted, "rowcount", 0) or 0)
+        return removed
+
     def delete_collection(self, owner: str, name: str) -> bool:
         owner = clamp_text(owner, max_length=128)
         name = clamp_text(name, max_length=128)

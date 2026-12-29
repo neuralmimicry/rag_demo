@@ -1149,6 +1149,41 @@ def _build_rag_collection(
     trace.record_span("build_documents", stage_started, metadata={"document_count": len(docs)})
     if not docs:
         raise ServiceError("no_documents")
+    return _publish_rag_documents(
+        deps,
+        trace,
+        owner=owner,
+        name=name,
+        version_id=version_id,
+        docs=docs,
+        source_count=len(sources),
+        chunk_size=chunk_size,
+        chunk_overlap=chunk_overlap,
+        max_chunks=max_chunks,
+        metadata_store=metadata_store,
+    )
+
+
+def _publish_rag_documents(
+    deps: AssistantPipelineDependencies,
+    trace: TraceRecorder,
+    *,
+    owner: str,
+    name: str,
+    version_id: str,
+    docs: List[Any],
+    source_count: int,
+    chunk_size: int,
+    chunk_overlap: int,
+    max_chunks: int,
+    metadata_store: Any,
+    extra_metadata: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Index ready-made documents and publish them as the active version.
+
+    The versioned artefact is written and staged first, then mirrored into the
+    legacy active path, then recorded, exactly as a sources-based build does.
+    """
 
     stage_started = time.monotonic()
     index = deps.build_rag_index(
@@ -1169,6 +1204,8 @@ def _build_rag_collection(
         "documents": len(docs),
         "chunks": chunk_count,
     }
+    if extra_metadata:
+        publication_metadata.update(extra_metadata)
     publication_paths = write_collection_version_artifact(
         rag_store,
         owner=owner,
@@ -1233,7 +1270,7 @@ def _build_rag_collection(
             name=name,
             version_id=version_id,
             paths=publication_paths,
-            source_count=len(sources),
+            source_count=source_count,
             documents=docs,
             chunks=getattr(index, "chunks", []) or [],
             base_metadata=publication_metadata,
@@ -1256,6 +1293,119 @@ def _build_rag_collection(
         "artifact_path": publication_paths.primary_artifact_path,
         "active_artifact_path": publication_paths.active_artifact_path,
     }
+
+
+def rag_active_index(deps: AssistantPipelineDependencies, *, owner: str, name: str) -> Any:
+    """Return the index a query for ``owner``/``name`` would search, or ``None``."""
+
+    return _load_active_rag_index(deps, owner=owner, name=name)
+
+
+def rag_active_version_id(deps: AssistantPipelineDependencies, *, owner: str, name: str) -> str:
+    """Return the recorded active version id for one collection ('' if unknown)."""
+
+    return _active_rag_version_id(deps, owner=owner, name=name)
+
+
+def rag_publish_documents(
+    deps: AssistantPipelineDependencies,
+    *,
+    owner: str,
+    name: str,
+    documents: List[Any],
+    version_id: str = "",
+    route: str = "rag_publish_documents",
+    metadata: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Publish documents that Refiner built itself as the collection's active version.
+
+    This is for internal producers, such as the research-feed ingest, that
+    already hold :class:`RagDocument` values. No HTTP route calls it, so the
+    request-side source guard does not apply; the producer owns provenance.
+    """
+
+    owner = str(owner or "").strip()
+    name = str(name or "").strip()
+    if not owner:
+        raise ServiceError("owner_required")
+    if not name:
+        raise ServiceError("name_required")
+    docs = list(documents or [])
+    if not docs:
+        raise ServiceError("no_documents")
+    settings = _rag_build_settings(deps, {"name": name})
+    version_id = str(version_id or "").strip() or uuid.uuid4().hex
+    trace = TraceRecorder(
+        deps,
+        owner=owner,
+        route=route,
+        intent=route,
+        request_meta={"name": name, "version_id": version_id, "document_count": len(docs)},
+    )
+    metadata_store = deps.get_rag_metadata_store()
+    try:
+        if metadata_store is not None:
+            try:
+                metadata_store.start_collection_build(
+                    owner,
+                    name,
+                    version_id=version_id,
+                    status="building",
+                    metadata={
+                        "route": route,
+                        "chunk_size": settings["chunk_size"],
+                        "chunk_overlap": settings["chunk_overlap"],
+                        "max_chunks": settings["max_chunks"],
+                        "source_count": len(docs),
+                    },
+                )
+            except Exception as exc:  # pragma: no cover - best effort only
+                deps.logger.debug("RAG publish start metadata skipped for %s/%s: %s", owner, name, exc)
+        result = _publish_rag_documents(
+            deps,
+            trace,
+            owner=owner,
+            name=name,
+            version_id=version_id,
+            docs=docs,
+            source_count=len(docs),
+            chunk_size=int(settings["chunk_size"]),
+            chunk_overlap=int(settings["chunk_overlap"]),
+            max_chunks=int(settings["max_chunks"]),
+            metadata_store=metadata_store,
+            extra_metadata=dict(metadata or {}),
+        )
+        trace.finish(
+            status="success",
+            response_meta={
+                "documents": result["documents"],
+                "chunks": result["chunks"],
+                "version_id": version_id,
+            },
+        )
+        return result
+    except ServiceError as exc:
+        _record_collection_build_failure(
+            deps,
+            owner=owner,
+            name=name,
+            version_id=version_id,
+            code=exc.code,
+            details=exc.details or str(exc),
+        )
+        trace.finish(status="failed", error_code=exc.code, error_detail=exc.details or str(exc))
+        raise
+    except Exception as exc:
+        _record_collection_build_failure(
+            deps,
+            owner=owner,
+            name=name,
+            version_id=version_id,
+            code="rag_publish_documents_failed",
+            details=str(exc),
+        )
+        trace.finish(status="failed", error_code="rag_publish_documents_failed", error_detail=str(exc))
+        raise
 
 
 def rag_collection_build(deps: AssistantPipelineDependencies, *, user: Optional[str], payload: Dict[str, Any]) -> ServiceResult:
