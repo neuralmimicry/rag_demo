@@ -1,0 +1,883 @@
+"""Public research feeds for the trading research index.
+
+Gail's trading advisor asks Refiner for research with ``POST /api/rag/query``
+against an index named ``crypto`` (by default). Gail creates that index with a
+one-line placeholder when it is missing, and nothing else ever wrote to it, so
+every query returned no matches. This module keeps such an index filled.
+
+It fetches a small set of public sources whose published terms allow automated
+use, turns each item into one dated document, and publishes the result through
+the normal versioned RAG publication path:
+
+* the alternative.me Crypto Fear & Greed Index (free API; commercial use allowed;
+  "Data from alternative.me" attribution is requested and is kept in the text);
+* Federal Reserve Board press releases (public domain; cite the Board);
+* European Central Bank press releases (free use; cite the ECB);
+* CFTC press and enforcement releases (US government works);
+* the Bitcoin Optech newsletter (MIT licence).
+
+Only titles, short summaries, links and dates are stored. No paid API is used
+and no route is added. Commercial news sites are deliberately absent: the ones
+checked forbid automated access or AI pipelines in their terms.
+
+The refresher only writes to indexes it manages: an index that holds nothing
+but Gail's bootstrap placeholder, an index it published earlier, or a missing
+index for an owner named in ``REFINER_RESEARCH_FEEDS_OWNERS``. A user's own
+index with the same name is never overwritten.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import email.utils
+import hashlib
+import html
+import json
+import logging
+import os
+import re
+import threading
+import time
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+from refiner.ai.rag_engine import RagDocument
+
+logger = logging.getLogger(__name__)
+
+MANAGED_BY = "refiner-research-feeds"
+BOOTSTRAP_SOURCE = "gail-trading-bootstrap"
+VERSION_PREFIX = "feeds-"
+DEFAULT_INDEX_NAME = "crypto"
+DEFAULT_INTERVAL_SECONDS = 1800
+MIN_INTERVAL_SECONDS = 300
+DEFAULT_RETENTION_DAYS = 14
+DEFAULT_MAX_ITEMS = 300
+DEFAULT_TIMEOUT_SECONDS = 20.0
+DEFAULT_MAX_FEED_BYTES = 2_000_000
+DEFAULT_KEEP_VERSIONS = 3
+USER_AGENT = "Refiner-research-feeds/1.0 (feed reader)"
+
+TITLE_MAX_CHARS = 300
+SUMMARY_MAX_CHARS = 700
+
+_WHITESPACE_RE = re.compile(r"\s+")
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_TAG_RE = re.compile(r"<[^>]+>")
+# Feed text ends up inside an LLM prompt. Items that read like instructions to
+# a model are dropped rather than passed on.
+_INJECTION_RE = re.compile(
+    r"(ignore|disregard|forget)\s+(all\s+|any\s+|the\s+)?(previous|prior|above|earlier)\s+(instructions|prompts?)"
+    r"|system\s+prompt|you\s+are\s+now\s+|<\s*/?\s*(system|assistant)\s*>",
+    re.IGNORECASE,
+)
+_ATOM_NS = "{http://www.w3.org/2005/Atom}"
+_DC_NS = "{http://purl.org/dc/elements/1.1/}"
+
+
+@dataclass(frozen=True)
+class FeedSpec:
+    """One public source and the terms it is used under."""
+
+    feed_id: str
+    kind: str  # "rss" (RSS 2.0 or Atom) or "fear_greed"
+    url: str
+    publisher: str
+    terms: str
+    label: str = ""
+
+
+DEFAULT_FEEDS: Tuple[FeedSpec, ...] = (
+    FeedSpec(
+        feed_id="fear-greed",
+        kind="fear_greed",
+        url="https://api.alternative.me/fng/?limit=8&format=json",
+        publisher="alternative.me",
+        terms="Free API, commercial use allowed; attribution: Data from alternative.me",
+        label="Crypto Fear & Greed Index",
+    ),
+    FeedSpec(
+        feed_id="fed-press",
+        kind="rss",
+        url="https://www.federalreserve.gov/feeds/press_all.xml",
+        publisher="Federal Reserve Board",
+        terms="Public domain; cite the Board as the source",
+        label="press release",
+    ),
+    FeedSpec(
+        feed_id="ecb-press",
+        kind="rss",
+        url="https://www.ecb.europa.eu/rss/press.html",
+        publisher="European Central Bank",
+        terms="Free use; the ECB must be cited as the source",
+        label="press release",
+    ),
+    FeedSpec(
+        feed_id="cftc-press",
+        kind="rss",
+        url="https://www.cftc.gov/RSS/RSSGP/rssgp.xml",
+        publisher="US CFTC",
+        terms="US government work",
+        label="press release",
+    ),
+    FeedSpec(
+        feed_id="cftc-enforcement",
+        kind="rss",
+        url="https://www.cftc.gov/RSS/RSSENF/rssenf.xml",
+        publisher="US CFTC",
+        terms="US government work",
+        label="enforcement release",
+    ),
+    FeedSpec(
+        feed_id="bitcoin-optech",
+        kind="rss",
+        url="https://bitcoinops.org/feed.xml",
+        publisher="Bitcoin Optech",
+        terms="MIT licence",
+        label="newsletter",
+    ),
+)
+
+
+@dataclass
+class FeedItem:
+    """One dated item from a feed, ready to become one RAG document."""
+
+    feed_id: str
+    item_id: str
+    title: str
+    summary: str
+    url: str
+    publisher: str
+    terms: str
+    label: str
+    published_unix: Optional[int]
+    text: str = ""
+
+    def document(self) -> RagDocument:
+        metadata: Dict[str, Any] = {
+            "managed_by": MANAGED_BY,
+            "feed_id": self.feed_id,
+            "item_id": self.item_id,
+            "title": self.title,
+            "summary": self.summary,
+            "url": self.url,
+            "source_url": self.url,
+            "publisher": self.publisher,
+            "terms": self.terms,
+            "label": self.label,
+        }
+        if self.published_unix is not None:
+            metadata["published_at"] = _iso_utc(self.published_unix)
+            metadata["published_at_unix"] = int(self.published_unix)
+        return RagDocument(
+            doc_id=self.item_id,
+            source=self.url or self.publisher,
+            text=self.text or _item_text(self),
+            metadata=metadata,
+        )
+
+
+@dataclass
+class RefreshReport:
+    """Outcome of one refresh cycle."""
+
+    fetched: Dict[str, int] = field(default_factory=dict)
+    failed: Dict[str, str] = field(default_factory=dict)
+    published: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    unchanged: List[str] = field(default_factory=list)
+    skipped: Dict[str, str] = field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# Text helpers
+# ---------------------------------------------------------------------------
+
+
+def _clean_text(value: Any, *, limit: int) -> str:
+    text = html.unescape(str(value or ""))
+    text = _TAG_RE.sub(" ", text)
+    text = _CONTROL_RE.sub(" ", text)
+    text = _WHITESPACE_RE.sub(" ", text).strip()
+    if len(text) > limit:
+        cut = text[: max(0, limit - 3)].rsplit(" ", 1)[0].rstrip(" ,;:")
+        text = f"{cut}..."
+    return text
+
+
+def _iso_utc(ts: int) -> str:
+    return dt.datetime.fromtimestamp(int(ts), tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _date_utc(ts: int) -> str:
+    return dt.datetime.fromtimestamp(int(ts), tz=dt.timezone.utc).strftime("%Y-%m-%d")
+
+
+def _parse_timestamp(value: Any) -> Optional[int]:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = email.utils.parsedate_to_datetime(raw)
+    except (TypeError, ValueError, IndexError):
+        parsed = None
+    if parsed is None:
+        try:
+            parsed = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    seconds = int(parsed.timestamp())
+    if seconds <= 0:
+        return None
+    return seconds
+
+
+def _item_id(feed_id: str, key: str) -> str:
+    digest = hashlib.sha256(f"{feed_id}\n{key}".encode("utf-8")).hexdigest()[:16]
+    return f"{feed_id}-{digest}"
+
+
+def _item_text(item: FeedItem) -> str:
+    when = f"published {_date_utc(item.published_unix)}" if item.published_unix is not None else "date not given"
+    lines = [item.title, f"{item.publisher} {item.label}, {when}.".replace("  ", " ")]
+    if item.summary and item.summary.rstrip(".") != item.title.rstrip("."):
+        lines.append(item.summary)
+    lines.append(f"Source: {item.publisher} ({item.url})." if item.url else f"Source: {item.publisher}.")
+    return "\n".join(line for line in lines if line)
+
+
+def _looks_like_injection(*values: str) -> bool:
+    return any(_INJECTION_RE.search(value or "") for value in values)
+
+
+# ---------------------------------------------------------------------------
+# Parsers
+# ---------------------------------------------------------------------------
+
+
+def _parse_xml(payload: bytes) -> ET.Element:
+    head = payload[:4096].lower()
+    # Entity declarations are the only way XML expands itself; no feed we use
+    # needs them, so refuse them instead of trusting the parser's limits.
+    if b"<!entity" in payload.lower() or (b"<!doctype" in head and b"[" in head):
+        raise ValueError("feed declares a DTD or entities")
+    return ET.fromstring(payload)
+
+
+def _child_text(element: ET.Element, *names: str) -> str:
+    for name in names:
+        child = element.find(name)
+        if child is not None and (child.text or "").strip():
+            return child.text or ""
+    return ""
+
+
+def _atom_link(entry: ET.Element) -> str:
+    fallback = ""
+    for link in entry.findall(f"{_ATOM_NS}link"):
+        href = str(link.get("href") or "").strip()
+        if not href:
+            continue
+        if link.get("rel") in (None, "", "alternate"):
+            return href
+        fallback = fallback or href
+    return fallback
+
+
+def parse_feed_items(feed: FeedSpec, payload: bytes) -> List[FeedItem]:
+    """Parse an RSS 2.0 or Atom document into feed items (newest first)."""
+
+    root = _parse_xml(payload)
+    entries: List[Tuple[str, str, str, str, str]] = []  # title, summary, link, guid, date
+    if root.tag == f"{_ATOM_NS}feed":
+        for entry in root.findall(f"{_ATOM_NS}entry"):
+            entries.append(
+                (
+                    _child_text(entry, f"{_ATOM_NS}title"),
+                    _child_text(entry, f"{_ATOM_NS}summary", f"{_ATOM_NS}content"),
+                    _atom_link(entry),
+                    _child_text(entry, f"{_ATOM_NS}id"),
+                    _child_text(entry, f"{_ATOM_NS}published", f"{_ATOM_NS}updated"),
+                )
+            )
+    else:
+        channel = root.find("channel")
+        for entry in (channel if channel is not None else root).findall("item"):
+            entries.append(
+                (
+                    _child_text(entry, "title"),
+                    _child_text(entry, "description"),
+                    _child_text(entry, "link"),
+                    _child_text(entry, "guid"),
+                    _child_text(entry, "pubDate", f"{_DC_NS}date"),
+                )
+            )
+    items: List[FeedItem] = []
+    seen: set = set()
+    for raw_title, raw_summary, raw_link, raw_guid, raw_date in entries:
+        title = _clean_text(raw_title, limit=TITLE_MAX_CHARS)
+        if not title:
+            continue
+        summary = _clean_text(raw_summary, limit=SUMMARY_MAX_CHARS)
+        link = _clean_text(raw_link, limit=1024)
+        if link and not link.startswith(("https://", "http://")):
+            link = ""
+        if _looks_like_injection(title, summary):
+            logger.warning("research feeds: dropped an instruction-like item from %s", feed.feed_id)
+            continue
+        item_id = _item_id(feed.feed_id, _clean_text(raw_guid, limit=1024) or link or title)
+        if item_id in seen:
+            continue
+        seen.add(item_id)
+        items.append(
+            FeedItem(
+                feed_id=feed.feed_id,
+                item_id=item_id,
+                title=title,
+                summary=summary,
+                url=link,
+                publisher=feed.publisher,
+                terms=feed.terms,
+                label=feed.label,
+                published_unix=_parse_timestamp(raw_date),
+            )
+        )
+    items.sort(key=lambda item: item.published_unix or 0, reverse=True)
+    return items
+
+
+def parse_fear_greed(feed: FeedSpec, payload: bytes) -> List[FeedItem]:
+    """Turn the alternative.me Fear & Greed response into one dated document.
+
+    One document carries the latest reading plus the recent trend, so a query
+    gets a single, current sentiment summary rather than several near-copies.
+    """
+
+    data = json.loads(payload.decode("utf-8"))
+    rows = data.get("data") if isinstance(data, dict) else None
+    readings: List[Tuple[int, int, str]] = []
+    for row in rows or []:
+        if not isinstance(row, Mapping):
+            continue
+        try:
+            value = int(str(row.get("value")).strip())
+            stamp = int(str(row.get("timestamp")).strip())
+        except (TypeError, ValueError):
+            continue
+        if not 0 <= value <= 100 or stamp <= 0:
+            continue
+        readings.append((stamp, value, _clean_text(row.get("value_classification"), limit=40)))
+    if not readings:
+        return []
+    readings.sort(reverse=True)
+    latest_ts, latest_value, latest_class = readings[0]
+    latest_date = _date_utc(latest_ts)
+    lines = [
+        f"Crypto Fear & Greed Index for {latest_date}: {latest_value} of 100 ({latest_class or 'unclassified'}).",
+        "The index summarises cryptocurrency market sentiment on a 0 (extreme fear) to 100 (extreme greed) scale.",
+    ]
+    if len(readings) > 1:
+        prev_ts, prev_value, prev_class = readings[1]
+        lines.append(
+            f"Previous reading ({_date_utc(prev_ts)}): {prev_value} ({prev_class or 'unclassified'}); "
+            f"change {latest_value - prev_value:+d}."
+        )
+        values = [value for _, value, _ in readings]
+        oldest_ts, oldest_value, _ = readings[-1]
+        lines.append(
+            f"Last {len(readings)} readings ({_date_utc(oldest_ts)} to {latest_date}): "
+            f"mean {sum(values) / len(values):.1f}, low {min(values)}, high {max(values)}, "
+            f"change over the window {latest_value - oldest_value:+d}."
+        )
+    lines.append("Data from alternative.me (https://alternative.me/crypto/fear-and-greed-index/).")
+    item = FeedItem(
+        feed_id=feed.feed_id,
+        item_id=f"{feed.feed_id}-latest",
+        title=f"Crypto Fear & Greed Index {latest_date}: {latest_value} ({latest_class or 'unclassified'})",
+        summary="",
+        url="https://alternative.me/crypto/fear-and-greed-index/",
+        publisher=feed.publisher,
+        terms=feed.terms,
+        label=feed.label,
+        published_unix=latest_ts,
+        text="\n".join(lines),
+    )
+    return [item]
+
+
+def parse_feed(feed: FeedSpec, payload: bytes) -> List[FeedItem]:
+    if feed.kind == "fear_greed":
+        return parse_fear_greed(feed, payload)
+    if feed.kind == "rss":
+        return parse_feed_items(feed, payload)
+    raise ValueError(f"unknown feed kind {feed.kind!r}")
+
+
+# ---------------------------------------------------------------------------
+# Fetching
+# ---------------------------------------------------------------------------
+
+
+def http_fetch(url: str, *, timeout: float = DEFAULT_TIMEOUT_SECONDS, max_bytes: int = DEFAULT_MAX_FEED_BYTES) -> bytes:
+    """GET one feed with a size cap. Raises on HTTP errors or oversize bodies."""
+
+    import requests  # local import keeps module import cheap for tests
+
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/rss+xml, application/atom+xml, application/xml, application/json;q=0.9, */*;q=0.5",
+    }
+    with requests.get(url, headers=headers, timeout=timeout, stream=True, allow_redirects=True) as response:
+        response.raise_for_status()
+        chunks: List[bytes] = []
+        total = 0
+        for chunk in response.iter_content(chunk_size=65536):
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > max_bytes:
+                # Large Atom feeds carry full articles; the newest entries come
+                # first, so a truncated body is still worth parsing below.
+                remaining = max_bytes - (total - len(chunk))
+                chunks.append(chunk[: max(0, remaining)])
+                break
+            chunks.append(chunk)
+        body = b"".join(chunks)
+    if total > max_bytes:
+        return _close_truncated_feed(body)
+    return body
+
+
+def _close_truncated_feed(body: bytes) -> bytes:
+    """Cut a truncated RSS/Atom body after its last complete item and close it."""
+
+    for end_tag, closing in ((b"</entry>", b"</feed>"), (b"</item>", b"</channel></rss>")):
+        cut = body.rfind(end_tag)
+        if cut != -1:
+            return body[: cut + len(end_tag)] + closing
+    raise ValueError("feed body exceeded the size cap without a complete item")
+
+
+# ---------------------------------------------------------------------------
+# Index contents
+# ---------------------------------------------------------------------------
+
+
+def chunk_is_managed(chunk: Any) -> bool:
+    metadata = getattr(chunk, "metadata", None)
+    if isinstance(metadata, Mapping) and metadata.get("managed_by") == MANAGED_BY:
+        return True
+    return str(getattr(chunk, "source", "") or "") == BOOTSTRAP_SOURCE
+
+
+def _index_is_ours(index: Any) -> bool:
+    chunks = list(getattr(index, "chunks", None) or [])
+    return bool(chunks) and all(
+        isinstance(getattr(chunk, "metadata", None), Mapping) and chunk.metadata.get("managed_by") == MANAGED_BY
+        for chunk in chunks
+    )
+
+
+def index_is_managed(index: Any) -> bool:
+    """True when every chunk is the Gail bootstrap placeholder or ours."""
+
+    chunks = list(getattr(index, "chunks", None) or [])
+    return all(chunk_is_managed(chunk) for chunk in chunks)
+
+
+def items_from_index(index: Any) -> List[FeedItem]:
+    """Recover the feed items a previous refresh published."""
+
+    items: Dict[str, FeedItem] = {}
+    for chunk in list(getattr(index, "chunks", None) or []):
+        metadata = getattr(chunk, "metadata", None)
+        if not isinstance(metadata, Mapping) or metadata.get("managed_by") != MANAGED_BY:
+            continue
+        item_id = str(metadata.get("item_id") or "").strip()
+        if not item_id or item_id in items:
+            continue
+        published = metadata.get("published_at_unix")
+        items[item_id] = FeedItem(
+            feed_id=str(metadata.get("feed_id") or ""),
+            item_id=item_id,
+            title=str(metadata.get("title") or ""),
+            summary=str(metadata.get("summary") or ""),
+            url=str(metadata.get("url") or ""),
+            publisher=str(metadata.get("publisher") or ""),
+            terms=str(metadata.get("terms") or ""),
+            label=str(metadata.get("label") or ""),
+            published_unix=int(published) if isinstance(published, (int, float)) else None,
+            text=str(getattr(chunk, "text", "") or ""),
+        )
+    return list(items.values())
+
+
+def merge_items(
+    previous: Sequence[FeedItem],
+    fresh: Mapping[str, Sequence[FeedItem]],
+    *,
+    now: float,
+    retention_days: int = DEFAULT_RETENTION_DAYS,
+    max_items: int = DEFAULT_MAX_ITEMS,
+) -> List[FeedItem]:
+    """Combine this cycle's items with earlier ones.
+
+    Fresh items replace earlier copies. Earlier dated items stay until they are
+    older than the retention window, so an item survives a feed rolling it off
+    or a failed fetch. Undated items live only while their feed still lists
+    them, unless the feed failed this cycle.
+    """
+
+    cutoff = now - max(1, int(retention_days)) * 86400
+    merged: Dict[str, FeedItem] = {}
+    for items in fresh.values():
+        for item in items:
+            if item.published_unix is not None and item.published_unix < cutoff:
+                continue
+            merged.setdefault(item.item_id, item)
+    fresh_feed_ids = set(fresh.keys())
+    for item in previous:
+        if item.item_id in merged:
+            continue
+        if item.published_unix is None:
+            if item.feed_id in fresh_feed_ids:
+                continue
+        elif item.published_unix < cutoff:
+            continue
+        merged[item.item_id] = item
+    ordered = sorted(merged.values(), key=lambda item: (item.published_unix or 0, item.item_id), reverse=True)
+    # One release can sit in two feeds (CFTC press and enforcement); keep one copy.
+    unique: List[FeedItem] = []
+    seen_urls: set = set()
+    for item in ordered:
+        key = item.url.rstrip("/").lower()
+        if key and key in seen_urls:
+            continue
+        if key:
+            seen_urls.add(key)
+        unique.append(item)
+    return unique[: max(1, int(max_items))]
+
+
+def content_hash(items: Iterable[FeedItem]) -> str:
+    digest = hashlib.sha256()
+    for item in sorted(items, key=lambda value: value.item_id):
+        digest.update(item.item_id.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(item.document().text.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(str(item.published_unix or "").encode("utf-8"))
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+
+def _env_int(env: Mapping[str, str], key: str, default: int, *, minimum: int) -> int:
+    try:
+        value = int(str(env.get(key, default)).strip())
+    except (TypeError, ValueError):
+        value = default
+    return max(minimum, value)
+
+
+def _env_flag(env: Mapping[str, str], key: str, default: bool) -> bool:
+    raw = str(env.get(key, "")).strip().lower()
+    if not raw:
+        return default
+    return raw in {"1", "true", "yes", "on"}
+
+
+def feeds_from_env(env: Mapping[str, str]) -> Tuple[FeedSpec, ...]:
+    """Default feeds, or a JSON list in ``REFINER_RESEARCH_FEEDS_SOURCES``.
+
+    Anyone adding a source must first check that its terms allow this use.
+    """
+
+    raw = str(env.get("REFINER_RESEARCH_FEEDS_SOURCES", "")).strip()
+    if not raw:
+        return DEFAULT_FEEDS
+    try:
+        entries = json.loads(raw)
+    except ValueError:
+        logger.warning("research feeds: REFINER_RESEARCH_FEEDS_SOURCES is not valid JSON; using the defaults")
+        return DEFAULT_FEEDS
+    feeds: List[FeedSpec] = []
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, Mapping):
+            continue
+        url = str(entry.get("url") or "").strip()
+        feed_id = re.sub(r"[^a-z0-9-]+", "-", str(entry.get("id") or "").strip().lower()).strip("-")
+        kind = str(entry.get("kind") or "rss").strip()
+        if not url.startswith("https://") or not feed_id or kind not in {"rss", "fear_greed"}:
+            continue
+        feeds.append(
+            FeedSpec(
+                feed_id=feed_id,
+                kind=kind,
+                url=url,
+                publisher=_clean_text(entry.get("publisher") or feed_id, limit=80),
+                terms=_clean_text(entry.get("terms") or "", limit=160),
+                label=_clean_text(entry.get("label") or "item", limit=40),
+            )
+        )
+    return tuple(feeds) or DEFAULT_FEEDS
+
+
+@dataclass(frozen=True)
+class FeedsConfig:
+    enabled: bool = True
+    index_name: str = DEFAULT_INDEX_NAME
+    owners: Tuple[str, ...] = ()
+    interval_seconds: int = DEFAULT_INTERVAL_SECONDS
+    retention_days: int = DEFAULT_RETENTION_DAYS
+    max_items: int = DEFAULT_MAX_ITEMS
+    keep_versions: int = DEFAULT_KEEP_VERSIONS
+    feeds: Tuple[FeedSpec, ...] = DEFAULT_FEEDS
+
+    @classmethod
+    def from_env(cls, env: Optional[Mapping[str, str]] = None) -> "FeedsConfig":
+        env = os.environ if env is None else env
+        owners = tuple(
+            dict.fromkeys(
+                part.strip() for part in str(env.get("REFINER_RESEARCH_FEEDS_OWNERS", "")).split(",") if part.strip()
+            )
+        )
+        return cls(
+            enabled=_env_flag(env, "REFINER_RESEARCH_FEEDS_ENABLED", True),
+            index_name=str(env.get("REFINER_RESEARCH_FEEDS_INDEX", "") or DEFAULT_INDEX_NAME).strip() or DEFAULT_INDEX_NAME,
+            owners=owners,
+            interval_seconds=_env_int(
+                env, "REFINER_RESEARCH_FEEDS_INTERVAL_SECONDS", DEFAULT_INTERVAL_SECONDS, minimum=MIN_INTERVAL_SECONDS
+            ),
+            retention_days=_env_int(env, "REFINER_RESEARCH_FEEDS_RETENTION_DAYS", DEFAULT_RETENTION_DAYS, minimum=1),
+            max_items=_env_int(env, "REFINER_RESEARCH_FEEDS_MAX_ITEMS", DEFAULT_MAX_ITEMS, minimum=10),
+            keep_versions=_env_int(env, "REFINER_RESEARCH_FEEDS_KEEP_VERSIONS", DEFAULT_KEEP_VERSIONS, minimum=1),
+            feeds=feeds_from_env(env),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Refresher
+# ---------------------------------------------------------------------------
+
+
+def discover_owners(rag_root: str, index_name: str) -> List[str]:
+    """Owners whose RAG directory holds an index with this name."""
+
+    owners: List[str] = []
+    root = str(rag_root or "").strip()
+    if not root or not os.path.isdir(root):
+        return owners
+    filename = f"{re.sub(r'[^A-Za-z0-9_.-]+', '_', index_name)}.json"
+    for entry in sorted(os.listdir(root)):
+        if entry == "collections":
+            continue
+        if os.path.isfile(os.path.join(root, entry, filename)):
+            owners.append(entry)
+    return owners
+
+
+class ResearchFeedRefresher:
+    """Keeps managed research indexes filled from public feeds.
+
+    ``load_index(owner, name)`` returns the active index (or ``None``);
+    ``publish(owner, name, documents, version_id, metadata)`` publishes one
+    version; ``prune(owner, name, current_version_id, keep)`` removes older
+    ``feeds-*`` versions. The Flask runtime wires these to the RAG service.
+    """
+
+    def __init__(
+        self,
+        config: FeedsConfig,
+        *,
+        rag_root: str,
+        load_index: Callable[[str, str], Any],
+        publish: Callable[..., Dict[str, Any]],
+        prune: Optional[Callable[[str, str, str, int], None]] = None,
+        fetch: Callable[[str], bytes] = http_fetch,
+        clock: Callable[[], float] = time.time,
+    ):
+        self.config = config
+        self.rag_root = rag_root
+        self._load_index = load_index
+        self._publish = publish
+        self._prune = prune
+        self._fetch = fetch
+        self._clock = clock
+        self._thread: Optional[threading.Thread] = None
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+
+    # -- one cycle ---------------------------------------------------------
+
+    def target_owners(self) -> Tuple[List[str], Dict[str, str]]:
+        """Owners to refresh, and owners skipped with the reason."""
+
+        skipped: Dict[str, str] = {}
+        candidates = list(dict.fromkeys(list(self.config.owners) + discover_owners(self.rag_root, self.config.index_name)))
+        targets: List[str] = []
+        for owner in candidates:
+            try:
+                index = self._load_index(owner, self.config.index_name)
+            except Exception as exc:  # pragma: no cover - defensive
+                skipped[owner] = f"load failed: {exc}"
+                continue
+            if index is None:
+                if owner in self.config.owners:
+                    targets.append(owner)
+                continue
+            if index_is_managed(index):
+                targets.append(owner)
+            else:
+                skipped[owner] = "index holds other content"
+        return targets, skipped
+
+    def fetch_all(self) -> Tuple[Dict[str, List[FeedItem]], Dict[str, str]]:
+        fresh: Dict[str, List[FeedItem]] = {}
+        failed: Dict[str, str] = {}
+        for feed in self.config.feeds:
+            try:
+                fresh[feed.feed_id] = parse_feed(feed, self._fetch(feed.url))
+            except Exception as exc:
+                failed[feed.feed_id] = f"{type(exc).__name__}: {str(exc)[:160]}"
+        return fresh, failed
+
+    def run_once(self) -> RefreshReport:
+        with self._lock:
+            report = RefreshReport()
+            owners, report.skipped = self.target_owners()
+            if not owners:
+                return report
+            fresh, report.failed = self.fetch_all()
+            report.fetched = {feed_id: len(items) for feed_id, items in fresh.items()}
+            if not fresh:
+                logger.warning("research feeds: every feed failed: %s", report.failed)
+                return report
+            now = self._clock()
+            for owner in owners:
+                try:
+                    self._refresh_owner(owner, fresh, now, report)
+                except Exception as exc:
+                    report.skipped[owner] = f"publish failed: {type(exc).__name__}: {str(exc)[:160]}"
+                    logger.warning("research feeds: refresh failed for one owner: %s", exc)
+            if report.published:
+                logger.info(
+                    "research feeds: published %s; fetched %s; failed %s",
+                    {key: value.get("documents") for key, value in report.published.items()},
+                    report.fetched,
+                    sorted(report.failed),
+                )
+            return report
+
+    def _refresh_owner(self, owner: str, fresh: Dict[str, List[FeedItem]], now: float, report: RefreshReport) -> None:
+        name = self.config.index_name
+        index = self._load_index(owner, name)
+        previous = items_from_index(index) if index is not None else []
+        items = merge_items(
+            previous,
+            fresh,
+            now=now,
+            retention_days=self.config.retention_days,
+            max_items=self.config.max_items,
+        )
+        if not items:
+            report.skipped[owner] = "no items"
+            return
+        digest = content_hash(items)
+        if index is not None and _index_is_ours(index) and content_hash(previous) == digest:
+            report.unchanged.append(owner)
+            return
+        version_id = f"{VERSION_PREFIX}{digest[:24]}"
+        result = self._publish(
+            owner,
+            name,
+            [item.document() for item in items],
+            version_id=version_id,
+            metadata={
+                "managed_by": MANAGED_BY,
+                "feeds_content_hash": digest,
+                "feeds": sorted(fresh.keys()),
+                "feeds_failed": sorted(report.failed.keys()),
+            },
+        )
+        report.published[owner] = dict(result or {})
+        if self._prune is not None:
+            try:
+                self._prune(owner, name, version_id, self.config.keep_versions)
+            except Exception as exc:  # pragma: no cover - best effort only
+                logger.debug("research feeds: prune skipped: %s", exc)
+
+    # -- background loop ---------------------------------------------------
+
+    def start(self, *, initial_delay: float = 30.0) -> Optional[threading.Thread]:
+        if not self.config.enabled or (self._thread is not None and self._thread.is_alive()):
+            return self._thread
+        self._stop.clear()
+        self._thread = threading.Thread(
+            target=self._loop, args=(initial_delay,), name="research-feeds", daemon=True
+        )
+        self._thread.start()
+        return self._thread
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def _loop(self, initial_delay: float) -> None:
+        if self._stop.wait(max(0.0, initial_delay)):
+            return
+        while not self._stop.is_set():
+            try:
+                self.run_once()
+            except Exception as exc:  # pragma: no cover - keep the loop alive
+                logger.warning("research feeds: refresh cycle failed: %s", exc)
+            if self._stop.wait(self.config.interval_seconds):
+                return
+
+
+def prune_feed_versions(
+    rag_root: str,
+    owner: str,
+    name: str,
+    current_version_id: str,
+    keep: int = DEFAULT_KEEP_VERSIONS,
+    metadata_store: Any = None,
+) -> List[str]:
+    """Delete all but the newest ``keep`` ``feeds-*`` versions of one collection.
+
+    Only versions this module published (``feeds-`` prefix) are touched, and the
+    current version is always kept. Returns the version ids removed.
+    """
+
+    import shutil
+
+    safe_owner = re.sub(r"[^A-Za-z0-9_.-]+", "_", owner or "default")
+    safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", name or "index")
+    collection_dir = os.path.join(str(rag_root or ""), "collections", safe_owner, safe_name)
+    if not os.path.isdir(collection_dir):
+        return []
+    versions = []
+    for entry in os.listdir(collection_dir):
+        path = os.path.join(collection_dir, entry)
+        if entry.startswith(VERSION_PREFIX) and os.path.isdir(path):
+            versions.append((os.path.getmtime(path), entry))
+    versions.sort(reverse=True)
+    kept = {current_version_id}
+    for _, entry in versions:
+        if len(kept) >= max(1, int(keep)):
+            break
+        kept.add(entry)
+    stale = [entry for _, entry in versions if entry not in kept]
+    if metadata_store is not None and stale:
+        delete_versions = getattr(metadata_store, "delete_collection_versions", None)
+        if callable(delete_versions):
+            delete_versions(owner, name, stale)
+    for entry in stale:
+        shutil.rmtree(os.path.join(collection_dir, entry), ignore_errors=True)
+    return stale

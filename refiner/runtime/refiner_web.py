@@ -128,6 +128,11 @@ from refiner.runtime.job_policy import (
     validate_user_extra_args,
 )
 from refiner.workflows.delivery.github_actions import verify_repository_builds
+from refiner.workflows.research.market_feeds import (
+    FeedsConfig as ResearchFeedsConfig,
+    ResearchFeedRefresher,
+    prune_feed_versions as _prune_research_feed_versions,
+)
 from refiner.solver_memory import SolverEpisode, SolverEpisodeStore
 from refiner.thought_inbox import (
     build_fingerprint as inbox_build_fingerprint,
@@ -20131,6 +20136,52 @@ _EXTRACTED_ASSISTANT_ADMIN_HANDLERS = build_assistant_admin_handlers(
 )
 
 
+def _build_research_feed_refresher(env: Optional[Dict[str, str]] = None) -> Optional[ResearchFeedRefresher]:
+    """Wire the public research-feed ingest to this process's RAG store.
+
+    It keeps Gail's trading research index ("crypto" by default) filled; see
+    ``refiner.workflows.research.market_feeds``. ``main()`` starts it, so tests
+    and imports never fetch anything.
+    """
+
+    config = ResearchFeedsConfig.from_env(env)
+    if not config.enabled:
+        return None
+    deps = _assistant_pipeline_dependencies()
+
+    def _load(owner: str, name: str) -> Any:
+        return assistant_service.rag_active_index(deps, owner=owner, name=name)
+
+    def _publish(owner: str, name: str, documents: List[Any], *, version_id: str, metadata: Dict[str, Any]) -> Dict[str, Any]:
+        return assistant_service.rag_publish_documents(
+            deps,
+            owner=owner,
+            name=name,
+            documents=documents,
+            version_id=version_id,
+            route="research_feeds_refresh",
+            metadata=metadata,
+        )
+
+    def _prune(owner: str, name: str, current_version_id: str, keep: int) -> None:
+        _prune_research_feed_versions(
+            rag_store.root,
+            owner,
+            name,
+            current_version_id,
+            keep,
+            metadata_store=deps.get_rag_metadata_store(),
+        )
+
+    return ResearchFeedRefresher(
+        config,
+        rag_root=rag_store.root,
+        load_index=_load,
+        publish=_publish,
+        prune=_prune,
+    )
+
+
 def rag_indexes() -> Response:
     """RAG endpoint for indexes."""
 
@@ -20412,6 +20463,15 @@ def main() -> int:
     # /proc entries (environment and memory hold the server's secrets).
     if set_process_non_dumpable(default=True):
         logger.info("Refiner server marked non-dumpable")
+    research_feeds = _build_research_feed_refresher()
+    if research_feeds is not None:
+        research_feeds.start()
+        logger.info(
+            "Research feeds refresher started for index %r every %ss (%d sources)",
+            research_feeds.config.index_name,
+            research_feeds.config.interval_seconds,
+            len(research_feeds.config.feeds),
+        )
     app.run(host=host, port=port, debug=debug, threaded=True)
     return 0
 
