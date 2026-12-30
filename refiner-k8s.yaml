@@ -22,6 +22,9 @@ spec:
         app.kubernetes.io/part-of: refiner-cluster
         nmc.neuralmimicry.ai/workload: refiner
     spec:
+      # Refiner never calls the Kubernetes API, and project commands run with
+      # the server's uid, so a mounted token would only be something to steal.
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
