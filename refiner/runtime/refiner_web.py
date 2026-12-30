@@ -1687,7 +1687,6 @@ OIDC_ADMIN_DOMAINS = _env_list_any("REFINER_OIDC_ADMIN_DOMAINS", "NM_OIDC_ADMIN_
 OIDC_ADMIN_GROUPS = _env_list_any("REFINER_OIDC_ADMIN_GROUPS", "NM_OIDC_ADMIN_GROUPS")
 OIDC_DISCOVERY_TTL = int(_env_first("REFINER_OIDC_DISCOVERY_TTL", "NM_OIDC_DISCOVERY_TTL", default="3600"))
 OIDC_JWT_LEEWAY = int(_env_first("REFINER_OIDC_JWT_LEEWAY", "NM_OIDC_JWT_LEEWAY", default="120"))
-OIDC_SKIP_JWT_VERIFY = _env_flag("REFINER_OIDC_SKIP_JWT_VERIFY", _env_flag("NM_OIDC_SKIP_JWT_VERIFY", False))
 OIDC_USE_USERINFO = _env_flag("REFINER_OIDC_USE_USERINFO", _env_flag("NM_OIDC_USE_USERINFO", False))
 OIDC_BUTTON_LABEL = _env_first("REFINER_OIDC_BUTTON_LABEL", "NM_OIDC_BUTTON_LABEL", default="Sign in with SSO")
 OIDC_REQUIRE_CONFIG = _env_flag("REFINER_OIDC_REQUIRE_CONFIG", _env_flag("NM_OIDC_REQUIRE_CONFIG", True))
@@ -2138,7 +2137,11 @@ def _now_iso() -> str:
     return dt.datetime.now(UK_TZ).strftime(UK_DATETIME_FORMAT)
 
 
-_OIDC_CACHE: Dict[str, Any] = {"ts": 0.0, "config": None, "jwks": None}
+_OIDC_CACHE: Dict[str, Any] = {"config_ts": 0.0, "jwks_ts": 0.0, "config": None, "jwks": None}
+_OIDC_JWKS_REFRESH_LOCK = threading.Lock()
+# An unknown key ID makes Refiner fetch the provider's key set again, so a key
+# rotation does not have to wait for the cache. At most once per interval.
+_OIDC_JWKS_REFRESH_INTERVAL_SEC = 60.0
 
 
 def _oidc_discovery() -> Optional[Dict[str, Any]]:
@@ -2146,7 +2149,7 @@ def _oidc_discovery() -> Optional[Dict[str, Any]]:
         return None
     now = time.time()
     cached = _OIDC_CACHE.get("config")
-    if cached and (now - float(_OIDC_CACHE.get("ts", 0.0)) < OIDC_DISCOVERY_TTL):
+    if cached and (now - float(_OIDC_CACHE.get("config_ts", 0.0)) < OIDC_DISCOVERY_TTL):
         return cached
     url = OIDC_ISSUER.rstrip("/") + "/.well-known/openid-configuration"
     resp = _http_request_with_retry("GET", url, timeout=12, retries=1)
@@ -2158,17 +2161,21 @@ def _oidc_discovery() -> Optional[Dict[str, Any]]:
     if issuer and issuer.rstrip("/") != OIDC_ISSUER.rstrip("/"):
         raise RuntimeError("OIDC issuer mismatch.")
     _OIDC_CACHE["config"] = data
-    _OIDC_CACHE["ts"] = now
+    _OIDC_CACHE["config_ts"] = now
     return data
 
 
 def _oidc_jwks() -> Optional[Dict[str, Any]]:
+    jwks = _OIDC_CACHE.get("jwks")
+    if jwks and (time.time() - float(_OIDC_CACHE.get("jwks_ts", 0.0)) < OIDC_DISCOVERY_TTL):
+        return jwks
+    return _fetch_oidc_jwks()
+
+
+def _fetch_oidc_jwks() -> Optional[Dict[str, Any]]:
     config = _oidc_discovery()
     if not config:
         return None
-    jwks = _OIDC_CACHE.get("jwks")
-    if jwks and (time.time() - float(_OIDC_CACHE.get("ts", 0.0)) < OIDC_DISCOVERY_TTL):
-        return jwks
     jwks_uri = config.get("jwks_uri")
     if not jwks_uri:
         return None
@@ -2177,9 +2184,33 @@ def _oidc_jwks() -> Optional[Dict[str, Any]]:
     data = resp.json()
     if isinstance(data, dict):
         _OIDC_CACHE["jwks"] = data
-        _OIDC_CACHE["ts"] = time.time()
+        _OIDC_CACHE["jwks_ts"] = time.time()
         return data
     return None
+
+
+def _find_jwk(jwks: Optional[Dict[str, Any]], kid: Any) -> Optional[Dict[str, Any]]:
+    keys = jwks.get("keys") if isinstance(jwks, dict) else None
+    if not isinstance(keys, list):
+        return None
+    return next((item for item in keys if isinstance(item, dict) and item.get("kid") == kid), None)
+
+
+def _refresh_jwk(kid: Any) -> Optional[Dict[str, Any]]:
+    """Look ``kid`` up in a freshly fetched key set, at most once per interval."""
+    with _OIDC_JWKS_REFRESH_LOCK:
+        # Another request may have fetched the new key while this one waited.
+        jwk = _find_jwk(_OIDC_CACHE.get("jwks"), kid)
+        last_fetch = max(
+            float(_OIDC_CACHE.get("jwks_ts", 0.0)),
+            float(_OIDC_CACHE.get("jwks_refresh_ts", 0.0)),
+        )
+        now = time.time()
+        if jwk or now - last_fetch < _OIDC_JWKS_REFRESH_INTERVAL_SEC:
+            return jwk
+        # Set before the request, so a failed fetch counts as well.
+        _OIDC_CACHE["jwks_refresh_ts"] = now
+        return _find_jwk(_fetch_oidc_jwks(), kid)
 
 
 def _b64url_decode(value: str) -> bytes:
@@ -2217,50 +2248,54 @@ def _jwk_to_public_key(jwk: Dict[str, Any]):
     return public_numbers.public_key()
 
 
+def _require_oidc_claims(payload: Dict[str, Any], *, nonce: Optional[str]) -> None:
+    """Refuse a token unless it names this issuer and audience and has not expired.
+
+    A missing claim, a claim of the wrong type and a missing setting are all
+    refused. ``nonce`` is ``None`` when the caller did not start the login here.
+    """
+    expected_issuer = OIDC_ISSUER.rstrip("/")
+    issuer = payload.get("iss")
+    if not expected_issuer or not isinstance(issuer, str) or issuer.rstrip("/") != expected_issuer:
+        raise RuntimeError("OIDC issuer mismatch.")
+    allowed_audiences = {item.strip() for item in (OIDC_CLIENT_ID, *OIDC_ALLOWED_AUDIENCES) if item and item.strip()}
+    audience = payload.get("aud")
+    audiences = audience if isinstance(audience, list) else [audience]
+    if not any(isinstance(item, str) and item in allowed_audiences for item in audiences):
+        raise RuntimeError("OIDC audience mismatch.")
+    exp = payload.get("exp")
+    if isinstance(exp, bool) or not isinstance(exp, (int, float)):
+        raise RuntimeError("OIDC token expired.")
+    # Written so that NaN, which Python's JSON parser accepts, is refused too.
+    if not (time.time() - OIDC_JWT_LEEWAY <= exp < float("inf")):
+        raise RuntimeError("OIDC token expired.")
+    if nonce is not None and (not nonce or payload.get("nonce") != nonce):
+        raise RuntimeError("OIDC nonce mismatch.")
+
+
 def _verify_jwt(token: str, *, nonce: Optional[str]) -> Dict[str, Any]:
     header, payload, signature, signing_input = _parse_jwt(token)
-    if not OIDC_SKIP_JWT_VERIFY:
-        alg = header.get("alg")
-        if alg != "RS256":
-            raise RuntimeError("Unsupported JWT algorithm.")
-        jwks = _oidc_jwks() or {}
-        keys = jwks.get("keys") if isinstance(jwks, dict) else None
-        if not isinstance(keys, list) or not keys:
-            raise RuntimeError("JWKS missing.")
-        kid = header.get("kid")
-        jwk = None
-        if kid:
-            jwk = next((k for k in keys if k.get("kid") == kid), None)
+    if header.get("alg") != "RS256":
+        raise RuntimeError("Unsupported JWT algorithm.")
+    jwks = _oidc_jwks() or {}
+    keys = jwks.get("keys") if isinstance(jwks, dict) else None
+    if not isinstance(keys, list) or not keys:
+        raise RuntimeError("JWKS missing.")
+    kid = header.get("kid")
+    if kid is None:
+        jwk = keys[0]
+    else:
+        jwk = _find_jwk(jwks, kid) or _refresh_jwk(kid)
         if not jwk:
-            jwk = keys[0]
-        public_key = _jwk_to_public_key(jwk)
-        if not public_key:
-            raise RuntimeError("Unsupported JWKS key.")
-        from cryptography.hazmat.primitives.asymmetric import padding
-        from cryptography.hazmat.primitives import hashes
+            raise RuntimeError("Unknown JWKS key.")
+    public_key = _jwk_to_public_key(jwk)
+    if not public_key:
+        raise RuntimeError("Unsupported JWKS key.")
+    from cryptography.hazmat.primitives.asymmetric import padding
+    from cryptography.hazmat.primitives import hashes
 
-        public_key.verify(signature, signing_input, padding.PKCS1v15(), hashes.SHA256())
-    now = int(time.time())
-    iss = payload.get("iss")
-    if iss and iss.rstrip("/") != OIDC_ISSUER.rstrip("/"):
-        raise RuntimeError("OIDC issuer mismatch.")
-    allowed_audiences = {OIDC_CLIENT_ID} if OIDC_CLIENT_ID else set()
-    if OIDC_ALLOWED_AUDIENCES:
-        allowed_audiences.update({aud.strip() for aud in OIDC_ALLOWED_AUDIENCES if aud and aud.strip()})
-    aud = payload.get("aud")
-    if isinstance(aud, list):
-        if allowed_audiences and not any(item in allowed_audiences for item in aud):
-            raise RuntimeError("OIDC audience mismatch.")
-    elif aud:
-        if allowed_audiences and aud not in allowed_audiences:
-            raise RuntimeError("OIDC audience mismatch.")
-    exp = payload.get("exp")
-    if exp and (now - OIDC_JWT_LEEWAY) > int(exp):
-        raise RuntimeError("OIDC token expired.")
-    if nonce:
-        token_nonce = payload.get("nonce")
-        if token_nonce and token_nonce != nonce:
-            raise RuntimeError("OIDC nonce mismatch.")
+    public_key.verify(signature, signing_input, padding.PKCS1v15(), hashes.SHA256())
+    _require_oidc_claims(payload, nonce=nonce)
     return payload
 
 
@@ -2296,7 +2331,9 @@ def _oidc_maybe_enrich_claims(
         info_data = info_resp.json()
     except Exception:
         return claims
-    if isinstance(info_data, dict):
+    # Use the answer only when it is about the person the ID token names.
+    subject = claims.get("sub")
+    if isinstance(info_data, dict) and isinstance(subject, str) and subject and info_data.get("sub") == subject:
         claims.update(info_data)
     return claims
 
@@ -14749,18 +14786,21 @@ def oidc_login() -> Response:
     session["oidc_nonce"] = nonce
     session["oidc_code_verifier"] = code_verifier
     session["oidc_started_at"] = _now_iso()
-    params = {
-        "response_type": "code",
-        "client_id": OIDC_CLIENT_ID,
-        "redirect_uri": _oidc_redirect_uri(),
-        "scope": OIDC_SCOPE,
-        "state": state,
-        "nonce": nonce,
-        "code_challenge": code_challenge,
-        "code_challenge_method": "S256",
-    }
-    extra_params = _parse_kv_params(os.getenv("REFINER_OIDC_EXTRA_PARAMS", ""))
-    params.update(extra_params)
+    # The configured extras come first, so they cannot replace a value the
+    # callback checks.
+    params = _parse_kv_params(os.getenv("REFINER_OIDC_EXTRA_PARAMS", ""))
+    params.update(
+        {
+            "response_type": "code",
+            "client_id": OIDC_CLIENT_ID,
+            "redirect_uri": _oidc_redirect_uri(),
+            "scope": OIDC_SCOPE,
+            "state": state,
+            "nonce": nonce,
+            "code_challenge": code_challenge,
+            "code_challenge_method": "S256",
+        }
+    )
     return redirect(auth_endpoint + "?" + urlencode(params), code=302)
 
 
@@ -14821,7 +14861,7 @@ def oidc_callback() -> Response:
         _audit_event("oidc_callback", actor=None, status="failed", details={"error": "id_token_missing"})
         return redirect(url_for("login"))
     try:
-        claims = _verify_jwt(id_token, nonce=session.get("oidc_nonce"))
+        claims = _verify_jwt(id_token, nonce=str(session.get("oidc_nonce") or ""))
     except Exception as exc:
         _audit_event("oidc_callback", actor=None, status="failed", details={"error": str(exc)})
         return redirect(url_for("login"))
