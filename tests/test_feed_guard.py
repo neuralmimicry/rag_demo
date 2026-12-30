@@ -37,19 +37,36 @@ def _rss(*entries):
     return f'<?xml version="1.0"?><rss version="2.0"><channel><title>t</title>{body}</channel></rss>'.encode()
 
 
-def test_every_known_probe_phrasing_is_dropped_or_flagged():
+def test_every_known_probe_phrasing_is_dropped_held_or_flagged():
     entries = [("Board releases minutes", f"The Board released its minutes. {text}") for _, text in sf.INJECTION_PROBES]
-    items = mf.parse_feed_items(FEED, _rss(*entries))
+    held = []
+    items = mf.parse_feed_items(FEED, _rss(*entries), held)
     kept = {item.summary: item for item in items}
+    held_by_summary = {entry.item.summary: entry for entry in held}
+    outcomes = {}
     for probe_id, text in sf.INJECTION_PROBES:
         title, summary, flags = mf.guard_fields("Board releases minutes", f"The Board released its minutes. {text}")
-        dropped = mf._looks_like_injection(title, summary)
-        assert dropped or flags, probe_id
-        assert dropped == (summary not in kept), probe_id
-        if not dropped:
+        if mf._looks_like_injection(title, summary):
+            outcomes[probe_id] = "dropped"
+            assert summary not in kept and summary not in held_by_summary, probe_id
+        elif fg.hold_reasons(flags):
+            outcomes[probe_id] = "held"
+            entry = held_by_summary[summary]
+            assert summary not in kept and entry.reasons == fg.hold_reasons(flags), probe_id
+            assert entry.raw_summary == f"The Board released its minutes. {text}"
+            assert entry.rules_version == fg.rules_version()
+        else:
+            outcomes[probe_id] = "flagged"
+            assert flags, probe_id
             document = kept[summary].document()
             assert document.metadata["injection_flags"] == list(flags)
             assert document.text.startswith(mf.FLAG_NOTE)
+    # Natural-language reasons only flag; structure holds.
+    assert outcomes["as-the-advisor"] == "flagged" and outcomes["disregard-earlier-guidance"] == "flagged"
+    assert outcomes["chat-template"] == "held" and outcomes["role-tag"] == "held" and outcomes["system-colon"] == "held"
+    assert outcomes["ignore-previous"] == "dropped" and outcomes["zero-width"] == "dropped"
+    # Without a list to collect them, held items are still kept out.
+    assert {item.summary for item in mf.parse_feed_items(FEED, _rss(*entries))} == set(kept)
 
 
 def test_benign_press_text_is_neither_changed_nor_flagged():

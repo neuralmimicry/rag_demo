@@ -47,6 +47,7 @@ import json
 import logging
 import os
 import re
+import dataclasses
 import threading
 import time
 import unicodedata
@@ -245,6 +246,20 @@ class RefreshReport:
     published: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     unchanged: List[str] = field(default_factory=list)
     skipped: Dict[str, str] = field(default_factory=dict)
+    held: List[str] = field(default_factory=list)
+    released: List[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class HeldItem:
+    """An item kept out of the index for a structural guard reason. The raw
+    title and summary are kept so a later rule revision can judge them again."""
+
+    item: FeedItem
+    raw_title: str
+    raw_summary: str
+    reasons: Tuple[str, ...]
+    rules_version: str
 
 
 # ---------------------------------------------------------------------------
@@ -389,8 +404,12 @@ def _atom_link(entry: ET.Element) -> str:
     return fallback
 
 
-def parse_feed_items(feed: FeedSpec, payload: bytes) -> List[FeedItem]:
-    """Parse an RSS 2.0 or Atom document into feed items (newest first)."""
+def parse_feed_items(feed: FeedSpec, payload: bytes, held: Optional[List[HeldItem]] = None) -> List[FeedItem]:
+    """Parse an RSS 2.0 or Atom document into feed items (newest first).
+
+    Items with a structural guard reason are left out; they go to ``held``
+    when it is given.
+    """
 
     root = _parse_xml(payload)
     entries: List[Tuple[str, str, str, str, str]] = []  # title, summary, link, guid, date
@@ -429,26 +448,31 @@ def parse_feed_items(feed: FeedSpec, payload: bytes) -> List[FeedItem]:
         if _looks_like_injection(title, summary):
             logger.warning("research feeds: dropped an instruction-like item from %s", feed.feed_id)
             continue
-        if flags:
-            logger.warning("research feeds: flagged an item from %s: %s", feed.feed_id, ", ".join(flags))
         item_id = _item_id(feed.feed_id, _clean_text(raw_guid, limit=1024) or link or title)
         if item_id in seen:
             continue
         seen.add(item_id)
-        items.append(
-            FeedItem(
-                feed_id=feed.feed_id,
-                item_id=item_id,
-                title=title,
-                summary=summary,
-                url=link,
-                publisher=feed.publisher,
-                terms=feed.terms,
-                label=feed.label,
-                published_unix=_parse_timestamp(raw_date),
-                flags=flags,
-            )
+        item = FeedItem(
+            feed_id=feed.feed_id,
+            item_id=item_id,
+            title=title,
+            summary=summary,
+            url=link,
+            publisher=feed.publisher,
+            terms=feed.terms,
+            label=feed.label,
+            published_unix=_parse_timestamp(raw_date),
+            flags=flags,
         )
+        hold = feed_guard.hold_reasons(flags)
+        if hold:
+            logger.warning("research feeds: held an item from %s: %s", feed.feed_id, ", ".join(hold))
+            if held is not None:
+                held.append(HeldItem(item, str(raw_title or ""), str(raw_summary or ""), hold, feed_guard.rules_version()))
+            continue
+        if flags:
+            logger.warning("research feeds: flagged an item from %s: %s", feed.feed_id, ", ".join(flags))
+        items.append(item)
     items.sort(key=lambda item: item.published_unix or 0, reverse=True)
     return items
 
@@ -562,11 +586,16 @@ def parse_fear_greed(feed: FeedSpec, payload: bytes, base_rates: Optional[BaseRa
     return [item]
 
 
-def parse_feed(feed: FeedSpec, payload: bytes, base_rates: Optional[BaseRatesFn] = None) -> List[FeedItem]:
+def parse_feed(
+    feed: FeedSpec,
+    payload: bytes,
+    base_rates: Optional[BaseRatesFn] = None,
+    held: Optional[List[HeldItem]] = None,
+) -> List[FeedItem]:
     if feed.kind == "fear_greed":
         return parse_fear_greed(feed, payload, base_rates)
     if feed.kind == "rss":
-        return parse_feed_items(feed, payload)
+        return parse_feed_items(feed, payload, held)
     raise ValueError(f"unknown feed kind {feed.kind!r}")
 
 
@@ -755,6 +784,145 @@ def content_hash(items: Iterable[FeedItem]) -> str:
     return digest.hexdigest()
 
 
+HELD_FILENAME = "research-feed-held.json"
+HoldJudge = Callable[[HeldItem], Optional[bool]]
+
+
+def _raw_digest(raw_title: str, raw_summary: str) -> str:
+    return hashlib.sha256(f"{raw_title}\0{raw_summary}".encode("utf-8")).hexdigest()[:24]
+
+
+class HoldStore:
+    """Items held out of the index, and those released from hold (one JSON
+    file, mode 600, beside the challenge ledger; never an index).
+
+    ``review`` releases a held item when the current rules no longer hold it
+    (a rule revision) or when a judge clears it. A judge-released item stays
+    released while its feed lists the same text.
+    """
+
+    def __init__(self, path: str):
+        self.path = path
+        self._lock = threading.Lock()
+
+    def _load(self) -> Dict[str, Dict[str, Any]]:
+        try:
+            with open(self.path, encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            data = {}
+        return {key: dict(data.get(key) or {}) for key in ("held", "released")}
+
+    def _save(self, data: Mapping[str, Any]) -> None:
+        directory = os.path.dirname(self.path) or "."
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        tmp = self.path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, sort_keys=True)
+        os.replace(tmp, self.path)
+
+    @staticmethod
+    def _entry(record: Mapping[str, Any]) -> HeldItem:
+        fields = dict(record["item"])
+        fields["flags"] = tuple(fields.get("flags") or ())
+        return HeldItem(FeedItem(**fields), record["raw_title"], record["raw_summary"],
+                        tuple(record["reasons"]), record["rules_version"])
+
+    def held(self) -> List[HeldItem]:
+        return [self._entry(record) for record in self._load()["held"].values()]
+
+    def add(self, held: Sequence[HeldItem], now: float) -> Tuple[List[HeldItem], List[FeedItem]]:
+        """Record this cycle's held items. Returns those not held before, and
+        the items a judge released earlier that the feed still lists unchanged."""
+
+        newly: List[HeldItem] = []
+        passed: List[FeedItem] = []
+        with self._lock:
+            data = self._load()
+            changed = False
+            for entry in held:
+                key = entry.item.item_id
+                digest = _raw_digest(entry.raw_title, entry.raw_summary)
+                if (data["released"].get(key) or {}).get("raw") == digest:
+                    passed.append(entry.item)
+                    continue
+                if (data["held"].get(key) or {}).get("raw") == digest:
+                    continue
+                data["held"][key] = {
+                    "item": dataclasses.asdict(entry.item),
+                    "raw_title": entry.raw_title,
+                    "raw_summary": entry.raw_summary,
+                    "raw": digest,
+                    "reasons": list(entry.reasons),
+                    "rules_version": entry.rules_version,
+                    "held_at": float(now),
+                }
+                newly.append(entry)
+                changed = True
+            if changed:
+                self._save(data)
+        return newly, passed
+
+    def review(
+        self,
+        now: float,
+        *,
+        retention_days: int,
+        judge: Optional[HoldJudge] = None,
+    ) -> Tuple[List[Tuple[HeldItem, FeedItem, str]], List[str]]:
+        """Judge every held item again. Returns (held, released item, released
+        by) for each release, and the ids that left the hold unreleased: aged
+        out of the retention window, or now matched by the drop rule."""
+
+        released: List[Tuple[HeldItem, FeedItem, str]] = []
+        expired: List[str] = []
+        horizon = now - retention_days * 86400
+        version = feed_guard.rules_version()
+        with self._lock:
+            data = self._load()
+            changed = False
+            for key, record in list(data["held"].items()):
+                try:
+                    entry = self._entry(record)
+                except (KeyError, TypeError, ValueError):
+                    del data["held"][key]
+                    changed = True
+                    continue
+                title, summary, flags = guard_fields(entry.raw_title, entry.raw_summary)
+                by = None
+                if _looks_like_injection(title, summary):  # dropped, never released
+                    del data["held"][key]
+                    expired.append(key)
+                    changed = True
+                    continue
+                if not feed_guard.hold_reasons(flags):
+                    by = f"rules {version}"
+                elif judge is not None:
+                    try:
+                        by = "judge" if judge(entry) is True else None
+                    except Exception as exc:  # a judge never breaks the refresh
+                        logger.info("research feeds: hold judge failed: %s", type(exc).__name__)
+                if by:
+                    item = dataclasses.replace(entry.item, title=title, summary=summary, flags=flags)
+                    released.append((entry, item, by))
+                    del data["held"][key]
+                    data["released"][key] = {"raw": record.get("raw"), "by": by, "at": float(now),
+                                             "rules_version": version}
+                    changed = True
+                elif (entry.item.published_unix or record.get("held_at") or now) < horizon:
+                    del data["held"][key]
+                    expired.append(key)
+                    changed = True
+            for key, record in list(data["released"].items()):
+                if float(record.get("at") or 0) < horizon:
+                    del data["released"][key]
+                    changed = True
+            if changed:
+                self._save(data)
+        return released, expired
+
+
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
@@ -924,9 +1092,18 @@ class ResearchFeedRefresher:
         clock: Callable[[], float] = time.time,
         integrity: Any = None,
         shadow: Any = None,
+        hold_store: Optional[HoldStore] = None,
+        hold_judge: Optional[HoldJudge] = None,
     ):
         self.config = config
         self.rag_root = rag_root
+        # Items with a structural guard reason never reach an index. They are
+        # kept here, beside the challenge ledger, until a rule revision or a
+        # judge clears them, or they age out.
+        self.hold_store = hold_store or HoldStore(os.path.join(rag_root, ".challenges", HELD_FILENAME))
+        # None until the Gail Challenge-class judge exists: (HeldItem) -> True clears it.
+        self.hold_judge = hold_judge
+        self._last_held: List[HeldItem] = []
         # Report-only challenger (feed_integrity.FeedIntegrityChallenger): it
         # audits each owner's index after a cycle and never changes it.
         self.integrity = integrity
@@ -986,11 +1163,12 @@ class ResearchFeedRefresher:
         fresh: Dict[str, List[FeedItem]] = {}
         failed: Dict[str, str] = {}
         self._last_readings = None
+        self._last_held = []
         for feed in self.config.feeds:
             try:
                 base_rates = self.base_rates.block if self.base_rates is not None else None
                 payload = self._fetch(feed.url)
-                fresh[feed.feed_id] = parse_feed(feed, payload, base_rates)
+                fresh[feed.feed_id] = parse_feed(feed, payload, base_rates, self._last_held)
                 if feed.kind == "fear_greed":
                     # Kept for the integrity challenger's recompute.
                     self._last_readings = parse_fear_greed_readings(payload)
@@ -1024,6 +1202,11 @@ class ResearchFeedRefresher:
                                     history=self.integrity.history())
             except Exception as exc:  # never let a check break the refresh loop
                 logger.warning("research feeds: integrity audit failed: %s: %s", type(exc).__name__, str(exc)[:160])
+        if hasattr(self.integrity, "evaluate_probe_sets"):
+            try:
+                self.integrity.evaluate_probe_sets()
+            except Exception as exc:
+                logger.warning("research feeds: probe sets failed: %s: %s", type(exc).__name__, str(exc)[:160])
 
     def run_once(self) -> RefreshReport:
         with self._lock:
@@ -1040,6 +1223,13 @@ class ResearchFeedRefresher:
                 self.audit_owners(owners)
                 return report
             now = self._clock()
+            known = self._indexed_ids(owners)
+            holds = self._review_holds(fresh, now, report)
+            if self.integrity is not None and hasattr(self.integrity, "audit_ingest"):
+                try:
+                    self.integrity.audit_ingest(fresh=fresh, known_ids=known, **holds)
+                except Exception as exc:  # never let a check break the refresh loop
+                    logger.warning("research feeds: ingest audit failed: %s: %s", type(exc).__name__, str(exc)[:160])
             for owner in owners:
                 try:
                     self._refresh_owner(owner, fresh, now, report)
@@ -1055,6 +1245,41 @@ class ResearchFeedRefresher:
                     sorted(report.failed),
                 )
             return report
+
+    def _indexed_ids(self, owners: Sequence[str]) -> set:
+        """Item ids already in any target owner's index, so an audit can tell
+        newly ingested items from ones seen before (also across restarts)."""
+
+        known: set = set()
+        for owner in owners:
+            try:
+                index = self._load_index(owner, self.config.index_name)
+            except Exception:  # pragma: no cover - defensive
+                continue
+            if index is not None:
+                known.update(item.item_id for item in items_from_index(index))
+        return known
+
+    def _review_holds(self, fresh: Dict[str, List[FeedItem]], now: float, report: RefreshReport) -> Dict[str, Any]:
+        """Record this cycle's held items and release the ones now cleared.
+        Released items join ``fresh`` so this cycle publishes them."""
+
+        newly: List[HeldItem] = list(self._last_held)
+        passed: List[FeedItem] = []
+        released: List[Tuple[HeldItem, FeedItem, str]] = []
+        expired: List[str] = []
+        try:
+            newly, passed = self.hold_store.add(self._last_held, now)
+            released, expired = self.hold_store.review(now, retention_days=self.config.retention_days,
+                                                       judge=self.hold_judge)
+        except Exception as exc:  # held items stay out of the index either way
+            logger.warning("research feeds: hold store failed: %s: %s", type(exc).__name__, str(exc)[:160])
+        for item in passed + [item for _, item, _ in released]:
+            listed = fresh.setdefault(item.feed_id, [])
+            listed[:] = [other for other in listed if other.item_id != item.item_id] + [item]
+        report.held = [entry.item.item_id for entry in newly]
+        report.released = [entry.item.item_id for entry, _, _ in released]
+        return {"held": newly, "released": released, "expired": expired}
 
     def _refresh_owner(self, owner: str, fresh: Dict[str, List[FeedItem]], now: float, report: RefreshReport) -> None:
         name = self.config.index_name

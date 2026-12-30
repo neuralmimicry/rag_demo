@@ -141,6 +141,8 @@ from refiner.runtime.job_policy import (
 from refiner.workflows.delivery.github_actions import verify_repository_builds
 from refiner.workflows.research.feed_integrity import challenger_from_env as _feed_integrity_from_env
 from refiner.workflows.research.shadow_feed import shadow_from_env as _feed_shadow_from_env
+from refiner.workflows.research.market_feeds import HELD_FILENAME as _FEED_HELD_FILENAME
+from refiner.workflows.research.market_feeds import HoldStore as _FeedHoldStore
 from refiner.workflows.research.market_feeds import (
     FeedsConfig as ResearchFeedsConfig,
     ResearchFeedRefresher,
@@ -20485,6 +20487,10 @@ def _build_research_feed_refresher(env: Optional[Dict[str, str]] = None) -> Opti
             hurdle_pct=config.base_rates.hurdle_pct,
             version=challenger_version,
         )
+    # Held items sit beside the ledger; without one, under the RAG root's .challenges.
+    hold_store = None
+    if integrity is not None:
+        hold_store = _FeedHoldStore(os.path.join(os.path.dirname(integrity.ledger.path), _FEED_HELD_FILENAME))
     return ResearchFeedRefresher(
         config,
         rag_root=rag_store.root,
@@ -20493,6 +20499,7 @@ def _build_research_feed_refresher(env: Optional[Dict[str, str]] = None) -> Opti
         prune=_prune,
         integrity=integrity,
         shadow=shadow,
+        hold_store=hold_store,
     )
 
 

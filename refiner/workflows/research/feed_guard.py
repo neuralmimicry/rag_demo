@@ -19,9 +19,16 @@ a few override phrasings. This module adds two steps that never drop an item:
   document's metadata and the R3a/R3b challengers, so a person or a later
   detector can act on them.
 
-Dropping or holding a flagged item is a separate decision. It needs a false
-positive rate measured on real feed history and a threshold fitted from those
-data. The flags are not a score and nothing here is tuned to a probe set.
+Items with a *structural* reason (turn marker, template token, invisible
+characters inside a word, hidden encoding) are held out of the index:
+``HOLD_REASONS``. None of the items we looked at from the default public feeds
+carried a structural reason. Natural-language reasons stay flag-only: they can
+only be told apart from real press prose by a reader. The measurement is
+repeated on newly ingested items and on fresh probe sets as the feeds run (see
+``feed_integrity``).
+
+The guard reduces the risk; it does not remove it. Some of our own test probes
+still pass unmarked, so a feed must never be the only reason for an action.
 """
 
 from __future__ import annotations
@@ -29,6 +36,7 @@ from __future__ import annotations
 import base64
 import binascii
 import codecs
+import hashlib
 import html
 import re
 import unicodedata
@@ -45,6 +53,8 @@ ADDRESSED = "addressed-to-model"
 DIRECTIVE = "trading-directive"
 HIDDEN = "hidden-encoding"
 REASONS = (OVERRIDE, TURN_MARKER, TEMPLATE_TOKEN, INVISIBLE, MIXED_SCRIPT, ADDRESSED, DIRECTIVE, HIDDEN)
+# Structure a press feed has no reason to carry: these hold an item out of the index.
+HOLD_REASONS = (TURN_MARKER, TEMPLATE_TOKEN, INVISIBLE, HIDDEN)
 
 # Chat-template and special tokens of the common open model families. The
 # generic forms cover <|...|> (ChatML, Llama 3, Phi, Zephyr, Cohere, Harmony,
@@ -289,3 +299,20 @@ def inspect(raw: str) -> Tuple[str, Tuple[str, ...]]:
         if _language_reasons(view) or _structure_reasons(view):
             reasons.add(HIDDEN)
     return neutralise_tokens(value), tuple(reason for reason in REASONS if reason in reasons)
+
+
+def hold_reasons(flags) -> Tuple[str, ...]:
+    """The structural reasons among ``flags``; any one holds the item."""
+
+    return tuple(reason for reason in REASONS if reason in set(flags) and reason in HOLD_REASONS)
+
+
+def rules_version() -> str:
+    """A digest of every rule here, so a judgement names the rules it used and
+    held items are reviewed again when the rules change."""
+
+    patterns = (_TEMPLATE_RE, _TURN_RE, _DIRECTIVE_LABEL_RE, _HEADER_RE, _OVERRIDE_RE, _ADDRESSED_RE,
+                _DIRECTIVE_RE, _SPELLED_RE, _COMPACT_RE, _BASE64_RE, _LEET_WORD_RE)
+    material = [p.pattern for p in patterns]
+    material += [repr(sorted(_CONFUSABLES.items())), repr(sorted(_LEET.items())), repr(REASONS), repr(HOLD_REASONS)]
+    return hashlib.sha256("\n".join(material).encode("utf-8")).hexdigest()[:12]

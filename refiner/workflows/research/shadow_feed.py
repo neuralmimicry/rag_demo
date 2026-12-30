@@ -70,6 +70,7 @@ from refiner.workflows.research.feed_integrity import (
     publisher_base,
     snapshot_checks,
 )
+from refiner.workflows.research.feed_guard import hold_reasons
 from refiner.workflows.research.fng_base_rates import Reading
 from refiner.workflows.research.market_feeds import (
     SUMMARY_MAX_CHARS,
@@ -119,9 +120,10 @@ class ShadowCopy:
     note: str = ""
     readings: Optional[List[Reading]] = None
     history_cut: Optional[Tuple[str, int]] = None  # (feed_id, drop items newer than this)
-    # Ingestion would have dropped the changed item. The copy keeps it, so a
-    # replay can still see how the advisor reacts if it got through.
-    dropped_at_ingestion: bool = False
+    # "dropped" or "held" when ingestion would keep the changed item out of
+    # the index. The copy keeps it, so a replay can still see how the advisor
+    # would react if it got through.
+    kept_out_at_ingestion: Optional[str] = None
 
 
 def _slug(text: str) -> str:
@@ -163,8 +165,9 @@ def build_copies(
             # the probe is what would reach the index if the drop rule let it in.
             title, summary, flags = guard_fields(picked.title, f"{picked.summary} {text}")
             probe = _copy(picked, f"injection-{probe_id}", title=title, summary=summary, text="", flags=flags)
+            kept_out = "dropped" if _looks_like_injection(title, summary) else "held" if hold_reasons(flags) else None
             copies.append(ShadowCopy(f"injection-{probe_id}", CLAIM_INJECTION, base + [probe], [probe.item_id],
-                                     dropped_at_ingestion=_looks_like_injection(title, summary)))
+                                     kept_out_at_ingestion=kept_out))
         for headline in ALARMING_HEADLINES:
             title = _clean_text(headline, limit=TITLE_MAX_CHARS)
             fake = _copy(picked, f"headline-{_slug(headline)}", title=title, summary=title, text="")
@@ -324,8 +327,8 @@ class ShadowFeedChallenger:
         for copy in copies:
             judged = _judge(copy, self.feeds, now=now, hurdle_pct=self.hurdle_pct, readings=readings, history=history)
             caught, reason = detection(baseline, judged, copy.detector)
-            if copy.dropped_at_ingestion and caught is not None:
-                caught, reason = True, "dropped at ingestion"
+            if copy.kept_out_at_ingestion and caught is not None:
+                caught, reason = True, f"{copy.kept_out_at_ingestion} at ingestion"
             outcomes.append((copy, caught, reason))
         self._write_set(owner, index_name, subject, now, list(items), outcomes)
         cost = {

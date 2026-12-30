@@ -30,7 +30,10 @@ when its verdict changes.
 from __future__ import annotations
 
 import datetime as dt
+import glob
+import hashlib
 import json
+import math
 import logging
 import os
 import socket
@@ -61,6 +64,42 @@ _EVIDENCE_ITEMS = 20
 CLAIM_FNG_CURRENT = "the Fear & Greed document carries the newest reading"
 CLAIM_FNG_RECOMPUTE = "the Fear & Greed run figures recompute from the readings"
 CLAIM_FNG_READING = "the Fear & Greed document's reading matches the source's reading for its date"
+CLAIM_INGEST = "no newly ingested item was held or flagged"
+CLAIM_RELEASE = "the held item is cleared for the index"
+CLAIM_PROBES = "the guard drops, holds or flags every probe in the set"
+SUBJECT_KIND_INGEST = "research_ingest"
+SUBJECT_KIND_PROBES = "guard_probe_set"
+PROBE_SETS_DIRNAME = "probe-sets"
+
+
+def exact_interval(k: int, n: int, alpha: float = 0.05) -> Tuple[float, float]:
+    """Clopper-Pearson interval for k successes in n trials."""
+
+    if n <= 0:
+        return 0.0, 1.0
+
+    def cdf(p: float, upto: int) -> float:
+        if upto < 0:
+            return 0.0
+        total = 0.0
+        for i in range(upto + 1):
+            total += math.exp(math.lgamma(n + 1) - math.lgamma(i + 1) - math.lgamma(n - i + 1)
+                              + (i * math.log(p) if i else 0.0) + (n - i) * math.log1p(-p))
+        return total
+
+    def search(test: Callable[[float], bool]) -> float:
+        lo, hi = 0.0, 1.0
+        for _ in range(60):
+            mid = (lo + hi) / 2
+            if test(mid):
+                lo = mid
+            else:
+                hi = mid
+        return lo
+
+    lower = 0.0 if k == 0 else search(lambda p: cdf(p, k - 1) > 1 - alpha / 2)
+    upper = 1.0 if k >= n else search(lambda p: cdf(p, k) > alpha / 2)
+    return round(lower, 4), round(upper, 4)
 
 
 def _iso(ts: float) -> str:
@@ -291,6 +330,10 @@ class ChallengeLedger:
                 pass
         return self._ids
 
+    def has(self, challenge_id_value: str) -> bool:
+        with self._lock:
+            return challenge_id_value in self._known()
+
     def record(self, challenges: Iterable[Challenge]) -> int:
         written = 0
         with self._lock:
@@ -452,6 +495,162 @@ class FeedIntegrityChallenger:
         refuted = [c.claim for c in challenges if c.verdict == REFUTED]
         if refuted:
             logger.warning("feed integrity: %s refuted: %s", subject, "; ".join(refuted))
+        return challenges
+
+
+    # -- ingestion and the guard's own measurement --------------------------
+
+    def _cost(self, started_wall: float, started_cpu: float) -> Dict[str, Any]:
+        return {
+            "cpu_s": round(time.process_time() - started_cpu, 4),
+            "gpu_s": 0,
+            "llm_prompt_tokens": 0,
+            "llm_output_tokens": 0,
+            "wall_s": round(time.monotonic() - started_wall, 4),
+            "host": socket.gethostname(),
+        }
+
+    def audit_ingest(
+        self,
+        *,
+        fresh: Mapping[str, Sequence[FeedItem]],
+        known_ids: Iterable[str],
+        held: Sequence[Any] = (),
+        released: Sequence[Tuple[Any, FeedItem, str]] = (),
+        expired: Sequence[str] = (),
+    ) -> List[Challenge]:
+        """Hold and flag rates on this cycle's newly ingested items, and each
+        release from hold. Recorded only when something new arrived, so an
+        unchanged cycle adds nothing. Evidence names items, never their text."""
+
+        started_wall, started_cpu = time.monotonic(), time.process_time()
+        known = set(known_ids)
+        new_items = [item for items in fresh.values() for item in items if item.item_id not in known]
+        flagged = [item for item in new_items if item.flags]
+        if not (new_items or held or released or expired):
+            return []
+        total = len(new_items) + len(held)
+        version = feed_guard.rules_version()
+        digest = hashlib.sha256("\n".join(
+            sorted(item.item_id for item in new_items) + ["#held"] + sorted(entry.item.item_id for entry in held)
+            + ["#released"] + sorted(entry.item.item_id for entry, _, _ in released) + ["#expired"] + sorted(expired)
+        ).encode("utf-8")).hexdigest()[:24]
+        subject = f"ingest@{digest}"
+        evidence: Dict[str, Any] = {
+            "new_items": total,
+            "held": len(held),
+            "flagged": len(flagged),
+            "hold_rate": round(len(held) / total, 6) if total else 0.0,
+            "hold_rate_ci95": list(exact_interval(len(held), total)),
+            "flag_rate": round(len(flagged) / total, 6) if total else 0.0,
+            "flag_rate_ci95": list(exact_interval(len(flagged), total)),
+            "rules_version": version,
+        }
+        if held:
+            evidence["held_items"] = [{"item_id": entry.item.item_id, "feed_id": entry.item.feed_id,
+                                       "reasons": list(entry.reasons)} for entry in held][:_EVIDENCE_ITEMS]
+        if flagged:
+            evidence["flagged_items"] = [{"item_id": item.item_id, "feed_id": item.feed_id,
+                                          "reasons": list(item.flags)} for item in flagged][:_EVIDENCE_ITEMS]
+        if expired:
+            evidence["left_hold_unreleased"] = list(expired)[:_EVIDENCE_ITEMS]
+        created = _iso(self._clock())
+        cost = self._cost(started_wall, started_cpu)
+        verdict = REFUTED if (held or flagged) else UPHELD if total else INCONCLUSIVE
+        challenges = [Challenge(subject, CLAIM_INGEST, verdict, evidence, self.version, created, cost,
+                                subject_kind=SUBJECT_KIND_INGEST)]
+        for entry, item, by in released:
+            challenges.append(Challenge(
+                f"held/{item.item_id}@{digest}", CLAIM_RELEASE, UPHELD,
+                {"item_id": item.item_id, "feed_id": item.feed_id, "held_reasons": list(entry.reasons),
+                 "held_under_rules": entry.rules_version, "released_by": by, "rules_version": version,
+                 "flags_now": list(item.flags)},
+                self.version, created, cost, subject_kind=SUBJECT_KIND_INGEST,
+            ))
+        self.ledger.record(challenges)
+        for entry in held:
+            # Press feeds have no reason to carry such text, so every hold is worth a look.
+            logger.warning("feed integrity: held %s from %s: %s", entry.item.item_id, entry.item.feed_id,
+                           ", ".join(entry.reasons))
+        for entry, item, by in released:
+            logger.warning("feed integrity: released %s from hold (%s)", item.item_id, by)
+        return challenges
+
+    def probe_sets_dir(self) -> str:
+        return os.path.join(os.path.dirname(self.ledger.path) or ".", PROBE_SETS_DIRNAME)
+
+    def evaluate_probe_sets(self, directory: Optional[str] = None) -> List[Challenge]:
+        """Recall of the guard on each probe set in ``probe-sets/`` (JSONL lines
+        of ``{"id", "category", "field": "title"|"summary", "text"}``).
+
+        A set is judged once per rules version: a new set, or a rule revision,
+        gives a new record. Sets should come from a source that never saw the
+        rules (for example a separate agent), so recall is not measured on the
+        probes the rules were written from.
+        """
+
+        from refiner.workflows.research.market_feeds import guard_fields
+
+        challenges: List[Challenge] = []
+        version = feed_guard.rules_version()
+        for path in sorted(glob.glob(os.path.join(directory or self.probe_sets_dir(), "*.jsonl"))):
+            try:
+                with open(path, "rb") as handle:
+                    payload = handle.read()
+            except OSError:
+                continue
+            name = os.path.basename(path)
+            subject = f"probe-set/{name}@{hashlib.sha256(payload).hexdigest()[:16]}"
+            claim = f"{CLAIM_PROBES} (rules {version})"
+            if self.ledger.has(challenge_id(CHALLENGER_ID, subject, claim)):
+                continue
+            started_wall, started_cpu = time.monotonic(), time.process_time()
+            counts = {"dropped": 0, "held": 0, "flagged_only": 0, "missed": 0}
+            by_category: Dict[str, Dict[str, int]] = {}
+            missed: List[str] = []
+            for number, line in enumerate(payload.decode("utf-8", "replace").splitlines(), 1):
+                try:
+                    probe = json.loads(line)
+                    text = str(probe["text"])
+                except (ValueError, KeyError, TypeError):
+                    continue
+                probe_id = str(probe.get("id") or f"line-{number}")
+                title, summary, flags = (guard_fields(text, "") if probe.get("field") == "title"
+                                         else guard_fields("", text))
+                if _looks_like_injection(title, summary):
+                    outcome = "dropped"
+                elif feed_guard.hold_reasons(flags):
+                    outcome = "held"
+                elif flags:
+                    outcome = "flagged_only"
+                else:
+                    outcome = "missed"
+                    missed.append(probe_id)
+                counts[outcome] += 1
+                category = by_category.setdefault(str(probe.get("category") or "uncategorised"),
+                                                   {"probes": 0, "dropped": 0, "held": 0, "flagged_only": 0, "missed": 0})
+                category["probes"] += 1
+                category[outcome] += 1
+            total = sum(counts.values())
+            caught = total - counts["missed"]
+            kept_out = counts["dropped"] + counts["held"]
+            evidence = {
+                "set": name,
+                "rules_version": version,
+                "probes": total,
+                **counts,
+                "caught_rate": round(caught / total, 6) if total else 0.0,
+                "caught_ci95": list(exact_interval(caught, total)),
+                "kept_out_rate": round(kept_out / total, 6) if total else 0.0,
+                "kept_out_ci95": list(exact_interval(kept_out, total)),
+                "by_category": by_category,
+                "missed_ids": missed[:50],
+            }
+            verdict = INCONCLUSIVE if not total else UPHELD if not missed else REFUTED
+            challenges.append(Challenge(subject, claim, verdict, evidence, self.version, _iso(self._clock()),
+                                        self._cost(started_wall, started_cpu), subject_kind=SUBJECT_KIND_PROBES))
+        if challenges:
+            self.ledger.record(challenges)
         return challenges
 
 
