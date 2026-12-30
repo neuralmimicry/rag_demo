@@ -37,7 +37,7 @@ from refiner.file_converter import FileConverter
 from refiner.language_detector import detect_languages
 from refiner.llm_providers import get_provider, LLMQuotaError, LLMError, request_category
 from refiner.repo_context import RepoIndex
-from refiner.solver_command_policy import evaluate_command_policy
+from refiner.solver_command_policy import evaluate_command_policy, set_confinement_roots
 from refiner.solver_command_trust import CommandTrustStore
 from refiner.solver_context import (
     PromptSection,
@@ -4616,7 +4616,7 @@ def _execute_shell_command(
             )
         return previous_success
 
-    policy = evaluate_command_policy(command)
+    policy = evaluate_command_policy(command, workdir=workdir)
     command_display = policy.command
     trust = None
     if not policy.allowed:
@@ -11353,7 +11353,7 @@ def _apply_step(
                     actions_log.append(
                         f"Starting dev server for localhost probe: {server_command} (port {port})"
                     )
-                    server_policy = evaluate_command_policy(server_command)
+                    server_policy = evaluate_command_policy(server_command, workdir=abs_workdir)
                     if not server_policy.allowed:
                         actions_log.append(
                             f"Blocked dev server command by solver policy: {server_command} ({server_policy.reason})"
@@ -11514,6 +11514,8 @@ def run_project_solver(
     """
     if not os.path.isdir(project_root):
         raise ValueError(f"Project root is not a directory: {project_root}")
+    # Paths named in solver commands must stay in this project (REFINER-G05).
+    set_confinement_roots([project_root])
 
     actions_log: List[str] = []
 

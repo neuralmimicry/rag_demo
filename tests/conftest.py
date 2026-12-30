@@ -177,3 +177,25 @@ except Exception:  # pragma: no cover
 # exercise it turn it on explicitly with a fake listing; everything else stays
 # offline and uses the configured window.
 os.environ.setdefault("REFINER_GAIL_MODEL_CAPABILITIES", "0")
+
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _isolated_command_policy_state(monkeypatch):
+    """Keep the solver command policy independent of this host and other tests.
+
+    Its loopback check reads this machine's listening sockets, and the solver
+    sets process-wide path roots per run (REFINER-G05).  Tests that exercise
+    either restore them explicitly.
+    """
+    try:
+        from refiner.workflows.solver import command_policy
+    except Exception:  # pragma: no cover - import errors surface in the tests themselves
+        yield
+        return
+    monkeypatch.setattr(command_policy, "_loopback_listeners", lambda: {})
+    saved = list(command_policy._confinement_roots)
+    yield
+    command_policy._confinement_roots = saved
