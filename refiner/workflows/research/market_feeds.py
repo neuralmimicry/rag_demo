@@ -22,6 +22,15 @@ Only titles, short summaries, links and dates are stored. No paid API is used
 and no route is added. Commercial news sites are deliberately absent: the ones
 checked forbid automated access or AI pipelines in their terms.
 
+Gail puts at most ``GAIL_RESEARCH_WINDOW_BYTES`` bytes of research into a
+prompt: its own header first, then the matches, newest first. A press release
+of the same day used to come before the Fear & Greed document and could push
+the end of its base rates out of the window. So that document no longer
+depends on its neighbours: it is pinned in every query result, it carries the
+time it was last put in force, which makes it the newest match, it has a
+reserved length (``FEAR_GREED_MAX_BYTES``), and the other items' source labels,
+which Gail lists before the first match, are bounded.
+
 The refresher only writes to indexes it manages: an index that holds nothing
 but Gail's bootstrap placeholder, an index it published earlier, or a missing
 index for an owner named in ``REFINER_RESEARCH_FEEDS_OWNERS``. A user's own
@@ -41,10 +50,12 @@ import re
 import threading
 import time
 import unicodedata
+import urllib.parse
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+from assistant_pipeline.retrieval.pinned import PINNED_METADATA_KEY
 from refiner.ai.rag_engine import RagDocument
 from refiner.workflows.research.fng_base_rates import (
     CACHE_DIRNAME as BASE_RATES_CACHE_DIRNAME,
@@ -71,6 +82,19 @@ DEFAULT_TIMEOUT_SECONDS = 20.0
 DEFAULT_MAX_FEED_BYTES = 2_000_000
 DEFAULT_KEEP_VERSIONS = 3
 USER_AGENT = "Refiner-research-feeds/1.0 (feed reader)"
+
+# Gail's cut of the research text in one advisor prompt, in bytes of UTF-8.
+GAIL_RESEARCH_WINDOW_BYTES = 1800
+# Reserved for the Fear & Greed document. Gail's header, with the default site
+# hints and five matches, and the document's own rank line take at most 572
+# bytes of the window (the tests rebuild them); the rest is spare.
+FEAR_GREED_MAX_BYTES = 1150
+# A reading is in force until the next one; Gail ignores it after two days.
+FEAR_GREED_MAX_AGE_DAYS = 2
+SOURCE_LABEL_MAX_CHARS = 40
+# Raise when document() changes, so that an unchanged set of items is still
+# published once in the new form.
+DOCUMENT_LAYOUT = 2
 
 TITLE_MAX_CHARS = 300
 SUMMARY_MAX_CHARS = 700
@@ -169,6 +193,12 @@ class FeedItem:
     label: str
     published_unix: Optional[int]
     text: str = ""
+    # When a pinned item was last put in force. Not part of the content hash.
+    updated_unix: Optional[int] = None
+
+    @property
+    def pinned(self) -> bool:
+        return self.item_id == _fear_greed_item_id(self.feed_id)
 
     def document(self) -> RagDocument:
         metadata: Dict[str, Any] = {
@@ -182,13 +212,19 @@ class FeedItem:
             "publisher": self.publisher,
             "terms": self.terms,
             "label": self.label,
+            "document_layout": DOCUMENT_LAYOUT,
         }
         if self.published_unix is not None:
             metadata["published_at"] = _iso_utc(self.published_unix)
             metadata["published_at_unix"] = int(self.published_unix)
+        if self.pinned:
+            metadata[PINNED_METADATA_KEY] = True
+        if self.updated_unix is not None:
+            # Gail orders matches by the newest numeric time in the metadata.
+            metadata["updated_at_unix"] = int(self.updated_unix)
         return RagDocument(
             doc_id=self.item_id,
-            source=self.url or self.publisher,
+            source=(self.url or self.publisher) if self.pinned else _source_label(self),
             text=self.text or _item_text(self),
             metadata=metadata,
         )
@@ -253,6 +289,25 @@ def _parse_timestamp(value: Any) -> Optional[int]:
 def _item_id(feed_id: str, key: str) -> str:
     digest = hashlib.sha256(f"{feed_id}\n{key}".encode("utf-8")).hexdigest()[:16]
     return f"{feed_id}-{digest}"
+
+
+def _fear_greed_item_id(feed_id: str) -> str:
+    return f"{feed_id}-latest"
+
+
+def _source_label(item: FeedItem) -> str:
+    """The publisher's host. The full link stays in the text and the metadata.
+
+    Gail lists every match's source before the first match, so a long link
+    here would take room from the Fear & Greed document.
+    """
+
+    try:
+        host = urllib.parse.urlsplit(item.url).hostname or ""
+    except ValueError:
+        host = ""
+    label = _ascii(host[4:] if host.startswith("www.") else host) or _ascii(item.publisher) or "source"
+    return label[:SOURCE_LABEL_MAX_CHARS]
 
 
 def _item_text(item: FeedItem) -> str:
@@ -394,6 +449,32 @@ def parse_fear_greed_readings(payload: bytes) -> List[Reading]:
     return sorted(readings.values(), reverse=True)
 
 
+# Dropped in this order when the document is over its reserved length. The
+# reading, the run, the band returns, the "Reading" sentence and the source
+# line are never dropped.
+_FEAR_GREED_OPTIONAL_LINES = (
+    "Worst drop in the day",
+    "Hours over",
+    "Gauges cryptocurrency",
+    "Hourly vol",
+    "Previous reading",
+)
+
+
+def _fit_fear_greed(lines: Sequence[str]) -> str:
+    """Whole lines, ASCII only, within ``FEAR_GREED_MAX_BYTES``."""
+
+    kept = [_ascii(line) for line in lines]
+    for prefix in _FEAR_GREED_OPTIONAL_LINES:
+        if len("\n".join(kept)) <= FEAR_GREED_MAX_BYTES:
+            break
+        kept = [line for line in kept if not line.startswith(prefix)]
+    text = "\n".join(kept)
+    if len(text) > FEAR_GREED_MAX_BYTES:  # pragma: no cover - the tests bound the longest document
+        logger.warning("research feeds: Fear & Greed document is %d bytes, over its %d", len(text), FEAR_GREED_MAX_BYTES)
+    return text
+
+
 def parse_fear_greed(feed: FeedSpec, payload: bytes, base_rates: Optional[BaseRatesFn] = None) -> List[FeedItem]:
     """Turn the alternative.me Fear & Greed response into one dated document.
 
@@ -409,6 +490,8 @@ def parse_fear_greed(feed: FeedSpec, payload: bytes, base_rates: Optional[BaseRa
     latest_ts, latest_value, latest_class = readings[0]
     latest_date = _date_utc(latest_ts)
     lines = [
+        # Gail reads its market regime from this exact phrase, date format
+        # included: "Crypto Fear & Greed Index for YYYY-MM-DD: N of 100 (label)".
         f"Crypto Fear & Greed Index for {latest_date}: {latest_value} of 100 ({latest_class or 'unclassified'}).",
         "Gauges cryptocurrency market sentiment: 0 extreme fear, 100 extreme greed.",
     ]
@@ -437,7 +520,7 @@ def parse_fear_greed(feed: FeedSpec, payload: bytes, base_rates: Optional[BaseRa
         lines.append("Data from alternative.me (https://alternative.me/crypto/fear-and-greed-index/).")
     item = FeedItem(
         feed_id=feed.feed_id,
-        item_id=f"{feed.feed_id}-latest",
+        item_id=_fear_greed_item_id(feed.feed_id),
         title=f"Crypto Fear & Greed Index {latest_date}: {latest_value} ({latest_class or 'unclassified'})",
         summary="",
         url="https://alternative.me/crypto/fear-and-greed-index/",
@@ -445,8 +528,7 @@ def parse_fear_greed(feed: FeedSpec, payload: bytes, base_rates: Optional[BaseRa
         terms=feed.terms,
         label=feed.label,
         published_unix=latest_ts,
-        # ASCII only: Gail cuts its research window at a byte offset.
-        text=_ascii("\n".join(lines)),
+        text=_fit_fear_greed(lines),
     )
     return [item]
 
@@ -558,6 +640,32 @@ def items_from_index(index: Any) -> List[FeedItem]:
     return list(items.values())
 
 
+def _index_layout_is_current(index: Any) -> bool:
+    return all(
+        chunk.metadata.get("document_layout") == DOCUMENT_LAYOUT for chunk in list(getattr(index, "chunks", None) or [])
+    )
+
+
+def put_in_force(items: Sequence[FeedItem], *, now: float) -> List[FeedItem]:
+    """Stamp a current pinned item as the newest one.
+
+    The index reading of a day stands until the next reading, so it is the
+    most recent evidence even when a press release came out after 00:00 UTC.
+    A reading that is no longer current keeps its own date.
+    """
+
+    newest = max([int(now)] + [item.published_unix + 1 for item in items if item.published_unix is not None and not item.pinned])
+    today = int(now) // 86400
+    return [
+        replace(item, updated_unix=newest)
+        if item.pinned
+        and item.published_unix is not None
+        and 0 <= today - item.published_unix // 86400 <= FEAR_GREED_MAX_AGE_DAYS
+        else item
+        for item in items
+    ]
+
+
 def merge_items(
     previous: Sequence[FeedItem],
     fresh: Mapping[str, Sequence[FeedItem]],
@@ -606,7 +714,7 @@ def merge_items(
 
 
 def content_hash(items: Iterable[FeedItem]) -> str:
-    digest = hashlib.sha256()
+    digest = hashlib.sha256(f"layout {DOCUMENT_LAYOUT}\n".encode("utf-8"))
     for item in sorted(items, key=lambda value: value.item_id):
         digest.update(item.item_id.encode("utf-8"))
         digest.update(b"\0")
@@ -887,14 +995,19 @@ class ResearchFeedRefresher:
             report.skipped[owner] = "no items"
             return
         digest = content_hash(items)
-        if index is not None and _index_is_ours(index) and content_hash(previous) == digest:
+        if (
+            index is not None
+            and _index_is_ours(index)
+            and _index_layout_is_current(index)
+            and content_hash(previous) == digest
+        ):
             report.unchanged.append(owner)
             return
         version_id = f"{VERSION_PREFIX}{digest[:24]}"
         result = self._publish(
             owner,
             name,
-            [item.document() for item in items],
+            [item.document() for item in put_in_force(items, now=now)],
             version_id=version_id,
             metadata={
                 "managed_by": MANAGED_BY,
