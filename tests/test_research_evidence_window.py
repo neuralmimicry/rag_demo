@@ -140,7 +140,7 @@ def test_long_multibyte_neighbours_of_the_same_day_cannot_cut_the_block() -> Non
     assert item.text in window
     assert "[rank=1 date=2026-12-30 age_days=0 source=" + FNG_URL + "]\nCrypto Fear & Greed" in window
     assert item.text.splitlines()[-2].startswith("Reading: ")
-    assert item.text.endswith("Data from alternative.me; prices: Binance public market data.")
+    assert item.text.endswith("Data from alternative.me; prices: Binance spot REST API klines.")
     # The next match still gets the rest of the window.
     assert "[rank=2 " in window
 
