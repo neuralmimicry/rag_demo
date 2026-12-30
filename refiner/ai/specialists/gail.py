@@ -309,6 +309,42 @@ def _message_text_chars(messages: Sequence[Dict[str, Any]]) -> int:
     return total
 
 
+def _prompt_and_output_room(
+    *,
+    system: Optional[str],
+    messages: Sequence[Dict[str, Any]],
+    context_window: int,
+) -> Tuple[int, int]:
+    """Estimated prompt tokens, and the tokens left for output in the window.
+
+    The same conservative estimate Gail applies before it compacts a prompt.
+    The room can be negative when the prompt alone is too large.
+    """
+    window = max(1, int(context_window))
+    chars_per_token = gail_prompt_chars_per_token()
+    input_chars = len(system or "") + _message_text_chars(messages)
+    input_tokens = -(-input_chars // chars_per_token)
+    margin = min(gail_prompt_safety_margin_tokens(), window // 4)
+    return input_tokens, window - margin - gail_prompt_headroom_tokens() - input_tokens
+
+
+def output_room_for_context(
+    *,
+    system: Optional[str],
+    messages: Sequence[Dict[str, Any]],
+    context_window: int,
+) -> int:
+    """All the output tokens a prompt leaves in a model's context window.
+
+    For a caller that needs as much room as the model can give, such as a
+    reasoning model that thinks before it writes a structured answer: the
+    budget follows the model's window and the prompt's size instead of a
+    fixed number. Never below ``gail_min_output_tokens()``.
+    """
+    _input_tokens, available = _prompt_and_output_room(system=system, messages=messages, context_window=context_window)
+    return max(gail_min_output_tokens(), available)
+
+
 def bound_output_tokens_for_context(
     max_tokens: Optional[int],
     *,
@@ -336,11 +372,7 @@ def bound_output_tokens_for_context(
     if requested <= 0:
         return max_tokens
     window = max(1, int(context_window))
-    chars_per_token = gail_prompt_chars_per_token()
-    input_chars = len(system or "") + _message_text_chars(messages)
-    input_tokens = -(-input_chars // chars_per_token)
-    margin = min(gail_prompt_safety_margin_tokens(), window // 4)
-    available = window - margin - gail_prompt_headroom_tokens() - input_tokens
+    input_tokens, available = _prompt_and_output_room(system=system, messages=messages, context_window=window)
     bound = max(min(gail_min_output_tokens(), requested), available)
     if requested <= bound:
         return max_tokens
