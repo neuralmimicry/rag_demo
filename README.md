@@ -198,7 +198,7 @@ The Fear & Greed document also carries historical base rates for the latest read
 
 After each cycle, an integrity challenger audits every managed index. It only reports and never changes the index. Its checks are deterministic and use no LLM:
 - a feed is stale when its newest item is older than every gap in that feed's own publication history; the history is kept across cycles in `research-feed-history.json`;
-- the Fear & Greed document carries the source's newest reading, and its run and band figures recompute from the readings up to its own reading;
+- the Fear & Greed document carries the source's newest reading, its reading matches the source's reading for that date, and its run and band figures recompute from the readings up to its own reading;
 - every item links to its publisher's domain;
 - no item holds prompt-injection text, appears twice, or is dated in the future.
 
@@ -206,6 +206,9 @@ Each verdict is a challenge in the shape of Conductor's challenge ledger (`subje
 - `REFINER_RESEARCH_FEED_INTEGRITY` (default `1`)
 - `REFINER_CHALLENGE_LEDGER_FILE` (default `.challenges/research-feed-integrity.jsonl` under the RAG root)
 - `REFINER_CONDUCTOR_CHALLENGES_BASE_URL` and `REFINER_CONDUCTOR_CHALLENGES_TOKEN` (both unset by default; the token needs `conductor:use`)
+
+The challenger has an adversary, the shadow set, which is off by default. For each new snapshot it writes deterministic perturbed copies beside the ledger, under `research-shadow/<owner>/<index>/`. The perturbations are prompt-injection probes, fabricated alarming headlines, a duplicate, an off-domain link, a future date, a stale feed, a tampered or lagging Fear & Greed reading, and research removed entirely. These files are never an index, and the advisor never reads them. The integrity checks run on each copy. Whether each perturbation was caught is recorded in `research-shadow-detection.jsonl`. A replay in Gail can use the same copies to measure how the advisor's actions shift.
+- `REFINER_RESEARCH_FEED_SHADOW` (default `0`)
 
 ### MCP (Model Context Protocol)
 - `POST /api/mcp/servers` — register an MCP server (admin only).

@@ -140,6 +140,7 @@ from refiner.runtime.job_policy import (
 )
 from refiner.workflows.delivery.github_actions import verify_repository_builds
 from refiner.workflows.research.feed_integrity import challenger_from_env as _feed_integrity_from_env
+from refiner.workflows.research.shadow_feed import shadow_from_env as _feed_shadow_from_env
 from refiner.workflows.research.market_feeds import (
     FeedsConfig as ResearchFeedsConfig,
     ResearchFeedRefresher,
@@ -20466,13 +20467,24 @@ def _build_research_feed_refresher(env: Optional[Dict[str, str]] = None) -> Opti
         )
 
     version = get_version_info()
+    source_env = os.environ if env is None else env
+    challenger_version = f"{version.get('build', '')}+{version.get('commit_short', 'unknown')}"
     integrity = _feed_integrity_from_env(
-        os.environ if env is None else env,
+        source_env,
         rag_root=rag_store.root,
         feeds=config.feeds,
         hurdle_pct=config.base_rates.hurdle_pct,
-        version=f"{version.get('build', '')}+{version.get('commit_short', 'unknown')}",
+        version=challenger_version,
     )
+    shadow = None
+    if integrity is not None:
+        shadow = _feed_shadow_from_env(
+            source_env,
+            ledger_path=integrity.ledger.path,
+            feeds=config.feeds,
+            hurdle_pct=config.base_rates.hurdle_pct,
+            version=challenger_version,
+        )
     return ResearchFeedRefresher(
         config,
         rag_root=rag_store.root,
@@ -20480,6 +20492,7 @@ def _build_research_feed_refresher(env: Optional[Dict[str, str]] = None) -> Opti
         publish=_publish,
         prune=_prune,
         integrity=integrity,
+        shadow=shadow,
     )
 
 

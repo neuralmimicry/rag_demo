@@ -893,12 +893,16 @@ class ResearchFeedRefresher:
         fetch: Callable[[str], bytes] = http_fetch,
         clock: Callable[[], float] = time.time,
         integrity: Any = None,
+        shadow: Any = None,
     ):
         self.config = config
         self.rag_root = rag_root
         # Report-only challenger (feed_integrity.FeedIntegrityChallenger): it
         # audits each owner's index after a cycle and never changes it.
         self.integrity = integrity
+        # Its adversary (shadow_feed.ShadowFeedChallenger, off by default):
+        # perturbed copies of each new snapshot, written outside the index.
+        self.shadow = shadow
         self._last_readings: Optional[List[Reading]] = None
         self._last_fresh: Dict[str, List[FeedItem]] = {}
         self._load_index = load_index
@@ -976,14 +980,18 @@ class ResearchFeedRefresher:
                 if index is None or not _index_is_ours(index):
                     continue
                 items = items_from_index(index)
+                snapshot = content_hash(items)
                 self.integrity.audit(
                     owner,
                     name,
                     items,
-                    content_hash(items),
+                    snapshot,
                     readings=self._last_readings,
                     source_items=self._last_fresh,
                 )
+                if self.shadow is not None:
+                    self.shadow.run(owner, name, items, snapshot, readings=self._last_readings,
+                                    history=self.integrity.history())
             except Exception as exc:  # never let a check break the refresh loop
                 logger.warning("research feeds: integrity audit failed: %s: %s", type(exc).__name__, str(exc)[:160])
 
