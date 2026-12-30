@@ -93,6 +93,14 @@ from refiner.runtime.billing_outbox import (
     new_request_id as _new_billing_request_id,
 )
 from refiner.runtime.env import set_process_non_dumpable
+from refiner.runtime.git_safety import (
+    GitWorkspaceError,
+    auth_config,
+    git_isolation,
+    pinned_remote_url,
+    safe_git_env,
+    sanitize_repo_config,
+)
 from refiner.runtime.github_policy import (
     PURPOSE_DIRECT,
     PURPOSE_FORK,
@@ -124,7 +132,9 @@ from refiner.runtime.job_policy import (
     sign_job_value,
     split_paths_env,
     stamp_job_trust,
+    strip_execution_payload_keys,
     strip_reserved_payload_keys,
+    user_command_policy_mode,
     validate_user_extra_args,
 )
 from refiner.workflows.delivery.github_actions import verify_repository_builds
@@ -7557,11 +7567,16 @@ class JobManager:
             env.setdefault("REFINER_PROCESS_NON_DUMPABLE", "1")
             if not _user_can_use_shared_llm_credentials(job.owner, role=owner_role):
                 env["REFINER_AI_INCLUDE_CONFIGURED_CANDIDATES"] = "0"
-            policy_mode = (
-                str(job.payload.get("solver_command_policy_mode") or _settings_defaults_for_user(job.owner).get("command_policy_mode") or "standard")
-                .strip()
-                .lower()
-            )
+            if is_privileged_trust(_job_trust(job)):
+                policy_mode = (
+                    str(job.payload.get("solver_command_policy_mode") or _settings_defaults_for_user(job.owner).get("command_policy_mode") or "standard")
+                    .strip()
+                    .lower()
+                )
+            else:
+                # The operator decides for unprivileged jobs; neither the
+                # payload nor the user's profile can loosen it (REFINER-G04).
+                policy_mode = user_command_policy_mode()
             if policy_mode in {"standard", "strict"}:
                 env["REFINER_SOLVER_COMMAND_POLICY_MODE"] = policy_mode
             job.process = subprocess.Popen(
@@ -7924,7 +7939,8 @@ class JobManager:
                 command += ["--requirements", requirements_path]
             if payload.get("requirements_only"):
                 command.append("--requirements-only")
-            if payload.get("project_run"):
+            privileged_job = is_privileged_trust(_job_trust(job))
+            if payload.get("project_run") and privileged_job:
                 command.append("--project-run")
             if payload.get("project_max_steps"):
                 command += ["--project-max-steps", str(payload.get("project_max_steps"))]
@@ -7935,13 +7951,15 @@ class JobManager:
                     "--project-output-dir",
                     self._require_job_path(job, str(payload.get("project_output_dir")), "project_output_dir"),
                 ]
-            if payload.get("codingagent"):
+            # Coding-agent CLIs run shell commands outside the solver's
+            # command policy, so only privileged jobs may start them.
+            if privileged_job and payload.get("codingagent"):
                 command += ["--codingagent", payload.get("codingagent")]
-            if payload.get("codingagent_fallback"):
+            if privileged_job and payload.get("codingagent_fallback"):
                 command += ["--codingagent-fallback", payload.get("codingagent_fallback")]
-            if payload.get("codingagent_model"):
+            if privileged_job and payload.get("codingagent_model"):
                 command += ["--codingagent-model", payload.get("codingagent_model")]
-            if payload.get("codingagent_reasoning_effort"):
+            if privileged_job and payload.get("codingagent_reasoning_effort"):
                 command += ["--codingagent-reasoning-effort", payload.get("codingagent_reasoning_effort")]
             if job.output_paths.get("primary"):
                 command += ["--output", job.output_paths["primary"]]
@@ -8003,7 +8021,7 @@ class JobManager:
                 if delivery_config != "default":
                     delivery_config = self._require_job_path(job, delivery_config, "delivery_config")
                 command += ["--delivery-config", delivery_config]
-            if payload.get("delivery_run"):
+            if payload.get("delivery_run") and is_privileged_trust(_job_trust(job)):
                 command.append("--delivery-run")
             if payload.get("delivery_allow_unfinished"):
                 command.append("--delivery-allow-unfinished")
@@ -8777,35 +8795,57 @@ class JobManager:
             return trim.rstrip("-")
         return name
 
-    def _git_env(self, token: Optional[str], askpass_dir: str) -> Dict[str, str]:
-        env = os.environ.copy()
-        env["GIT_TERMINAL_PROMPT"] = "0"
-        if token:
-            os.makedirs(askpass_dir, exist_ok=True)
-            askpass_path = os.path.join(askpass_dir, ".git-askpass.sh")
-            script = (
-                "#!/bin/sh\n"
-                "case \"$1\" in\n"
-                "  *Username*) printf '%s\\n' x-access-token ;;\n"
-                "  *Password*) printf '%s\\n' \"$GIT_ASKPASS_TOKEN\" ;;\n"
-                "  *) printf '%s\\n' \"$GIT_ASKPASS_TOKEN\" ;;\n"
-                "esac\n"
-            )
-            with open(askpass_path, "w", encoding="utf-8") as handle:
-                handle.write(script)
-            try:
-                os.chmod(askpass_path, 0o700)
-            except Exception:
-                pass
-            env["GIT_ASKPASS"] = askpass_path
-            # Keep the secret out of the helper script and let Git pass the
-            # prompt text through the small, process-local environment instead.
-            env["GIT_ASKPASS_TOKEN"] = token
-        return env
+    @staticmethod
+    def _job_remote_url(job: Job) -> Optional[str]:
+        """The job's pinned HTTPS remote, validated (REFINER-G04).
+
+        ``repo_info`` is persisted on shared storage, so the URL is checked
+        again on every use: a credential only ever goes to an allowed host.
+        """
+        info = job.repo_info if isinstance(getattr(job, "repo_info", None), dict) else {}
+        clone_url = str(info.get("clone_url") or "").strip()
+        if not clone_url:
+            return None
+        return pinned_remote_url(clone_url)
+
+    def _git_env(self, token: Optional[str], auth_url: Optional[str] = None) -> Dict[str, str]:
+        """The allowlisted environment for one server-side git command.
+
+        No server secret is copied (REFINER-G04).  A token is added only for
+        the HTTPS origin of ``auth_url`` and only to this one process.
+        """
+        config = auth_config(token, auth_url or "https://github.com/") if token else None
+        return safe_git_env(config=config)
 
     def _git_run(self, command: List[str], cwd: str, job: Job, token: Optional[str] = None) -> subprocess.CompletedProcess:
-        askpass_dir = os.path.dirname(job.log_path) if job.log_path else cwd
-        env = self._git_env(token, askpass_dir)
+        def refused(reason: str) -> subprocess.CompletedProcess:
+            job.append_log(f"git refused: {reason}")
+            return subprocess.CompletedProcess(command, 128, stdout="", stderr=f"git refused: {reason}")
+
+        try:
+            remote_url = self._job_remote_url(job)
+            # Job commands can write the workspace's .git; drop every config
+            # key that names a program or rewrites a URL before git reads it.
+            if cwd and os.path.abspath(cwd) != os.path.abspath(BASE_DIR) and os.path.lexists(os.path.join(cwd, ".git")):
+                dropped = sanitize_repo_config(cwd, expected_remote_url=remote_url)
+                if dropped:
+                    job.append_log(
+                        "git: removed repository settings that can run programs or redirect git: "
+                        + ", ".join(sorted(set(dropped)))
+                    )
+            env = self._git_env(token, remote_url)
+        except GitWorkspaceError as exc:
+            return refused(str(exc))
+        if cwd:
+            # Never look above the directory git was started in for a
+            # repository: a parent directory on shared storage is writable
+            # by job commands.
+            env["GIT_CEILING_DIRECTORIES"] = os.path.dirname(os.path.abspath(cwd))
+        if token and not git_isolation().get("isolated"):
+            job.append_log(
+                "git: binaries are readable by this user, so other processes of the same user "
+                "could read this command's credential while it runs (see docs/job-isolation.md)"
+            )
         job.append_log(f"git: {' '.join(command)}")
         # Git operates on shared storage in production.  A stalled NFS write must
         # fail the job and release its worker rather than holding the whole web
@@ -8838,6 +8878,10 @@ class JobManager:
             )
 
     def _git_clone(self, clone_url: str, workspace: str, branch: str, token: Optional[str], job: Job) -> None:
+        try:
+            clone_url = pinned_remote_url(clone_url)
+        except GitWorkspaceError as exc:
+            raise ValueError(f"git clone refused: {exc}") from None
         result = self._git_run(
             ["git", "clone", "--depth", "1", "--branch", branch, clone_url, workspace],
             cwd=BASE_DIR,
@@ -8928,8 +8972,14 @@ class JobManager:
             raise ValueError(f"git push refused: {exc}") from None
         mode = _github_push_mode(branch, job_id=str(getattr(job, "job_id", "") or ""), privileged=privileged, config=config)
         remote_ref = f"refs/heads/{branch}"
+        # Push to the recorded, validated URL rather than whatever the
+        # workspace's config says "origin" is (REFINER-G04).
+        try:
+            remote = self._job_remote_url(job) or "origin"
+        except GitWorkspaceError as exc:
+            raise ValueError(f"git push refused: {exc}") from None
         remote_result = self._git_run(
-            ["git", "ls-remote", "origin", remote_ref],
+            ["git", "ls-remote", remote, remote_ref],
             cwd=workspace,
             job=job,
             token=token,
@@ -8956,12 +9006,12 @@ class JobManager:
                 "git",
                 "push",
                 f"--force-with-lease={remote_ref}:{remote_sha}",
-                "origin",
+                remote,
                 f"HEAD:{branch}",
             ]
         else:
             # Fast-forward only: git itself refuses to rewrite history here.
-            push_command = ["git", "push", "origin", f"HEAD:{branch}"]
+            push_command = ["git", "push", remote, f"HEAD:{branch}"]
         result = self._git_run(push_command, cwd=workspace, job=job, token=token)
         if result.returncode != 0:
             stderr = result.stderr.strip()
@@ -11746,6 +11796,9 @@ def _apply_job_submission_policy(payload: Dict[str, Any], user: str, trust: str)
     flag that this caller may not use (REFINER-G01).
     """
     strip_reserved_payload_keys(payload)
+    removed = strip_execution_payload_keys(payload, trust=trust)
+    if removed:
+        logger.info("job submission by %s: ignored execution settings %s (server-owned for this account)", user, ", ".join(removed))
     normalize_submitted_job_paths(payload, trust=trust, roots=_job_path_roots(user))
 
 

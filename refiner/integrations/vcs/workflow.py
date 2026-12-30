@@ -15,6 +15,8 @@ import shutil
 import subprocess
 import time
 
+from refiner.runtime.git_safety import run_git
+
 
 DEFAULT_PROVIDER = "github"
 DEFAULT_BASE_URL = "https://github.com"
@@ -48,7 +50,8 @@ def _run(command: List[str], *, cwd: str, timeout_sec: int = 20) -> Dict[str, An
         "duration_sec": 0.0,
     }
     try:
-        completed = subprocess.run(
+        runner = run_git if command and os.path.basename(str(command[0])) == "git" else subprocess.run
+        completed = runner(
             command,
             cwd=cwd,
             capture_output=True,
@@ -77,7 +80,7 @@ def _is_git_repo(project_root: str) -> bool:
     if _looks_like_git_repo(project_root):
         return True
     try:
-        result = subprocess.run(
+        result = run_git(
             ["git", "-C", project_root, "rev-parse", "--is-inside-work-tree"],
             capture_output=True,
             text=True,
@@ -91,7 +94,7 @@ def _is_git_repo(project_root: str) -> bool:
 
 def _current_branch(project_root: str) -> Optional[str]:
     try:
-        result = subprocess.run(
+        result = run_git(
             ["git", "-C", project_root, "rev-parse", "--abbrev-ref", "HEAD"],
             capture_output=True,
             text=True,
@@ -108,7 +111,7 @@ def _current_branch(project_root: str) -> Optional[str]:
 
 def _status_porcelain(project_root: str) -> Optional[str]:
     try:
-        result = subprocess.run(
+        result = run_git(
             ["git", "-C", project_root, "status", "--porcelain"],
             capture_output=True,
             text=True,
@@ -140,7 +143,7 @@ def _parse_git_remote(remote_url: str) -> Optional[Dict[str, str]]:
 
 def _get_remote_url(project_root: str, remote: str) -> Optional[str]:
     try:
-        result = subprocess.run(
+        result = run_git(
             ["git", "-C", project_root, "remote", "get-url", remote],
             capture_output=True,
             text=True,

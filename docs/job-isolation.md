@@ -257,6 +257,61 @@ Pushes are fast-forward only. There are two exceptions:
 - Privileged jobs may force-push branches under
   `REFINER_GITHUB_FORCE_PUSH_PREFIXES`.
 
+## Git the platform runs (REFINER-G04)
+
+After a job's runner exits, the web server commits and pushes the job's
+workspace. The delivery pipeline and the job runner also run git in project
+directories. A job's own commands can write that directory's `.git`, and git
+runs programs named there: hooks, `core.fsmonitor`, `filter.<driver>.*`,
+`credential.helper`, `gpg.program`, merge drivers. It also follows
+`url.<base>.insteadOf` rewrites. The code is in `refiner/runtime/git_safety.py`.
+
+Every git process Refiner starts now gets:
+
+- **An allowlisted environment** (`safe_git_env`). It carries `PATH`, locale,
+  CA bundle, proxy settings without credentials and the git identity. It
+  carries no server or runner secret. `GIT_CONFIG_NOSYSTEM=1` and
+  `GIT_CONFIG_GLOBAL=/dev/null` turn off the system and user config, and
+  askpass and terminal prompts are off.
+- **Command-scope settings** in `GIT_CONFIG_COUNT` variables. These rank like
+  `-c` and reach every git subprocess. They switch off hooks
+  (`core.hooksPath=/dev/null`), `core.fsmonitor`, credential helpers, signing
+  and submodule recursion. Server-side git may only use HTTPS
+  (`protocol.allow=never`, `protocol.https.allow=always`).
+
+Server-side git also gets:
+
+- **A cleaned repository config.** Before each command the server rewrites
+  `.git/config`, keeping only inert keys: core format settings,
+  `remote.origin.url`/`fetch`, `branch.*.remote`/`merge`, `user.name`/`email`
+  and `extensions.objectformat`. Everything else is removed and named in the
+  job log, including drivers, includes, `insteadOf`, `pushurl` and per-URL HTTP
+  settings. A `.git` that is a symlink or a `gitdir:` file, or that has a
+  `commondir`, is refused. `GIT_CEILING_DIRECTORIES` stops git finding a
+  repository above the workspace.
+- **A pinned remote.** `ls-remote` and `push` use the job's recorded
+  `clone_url`. That must be `https://github.com/<owner>/<repo>`; it is checked
+  again on every use, because the record lives on shared storage.
+- **A credential for one origin only.** The token travels as an
+  `http.https://github.com/.extraHeader` setting, and only to the clone,
+  `ls-remote` or push that needs it. It is never put in a file, an askpass
+  script or the command line.
+- **Non-dumpable git.** The container image makes git's ELF binaries
+  execute-only (mode `0711`). The kernel starts a program its user cannot read
+  as non-dumpable, so job commands of the same user cannot read the running
+  git's `/proc/<pid>/environ`, file descriptors or memory. Without that (for
+  example on a developer machine), the job log says that the credential was
+  readable by same-user processes while git ran.
+
+### Execution settings are server-owned
+
+An ordinary user's submission loses these keys: `solver_command_policy_mode`,
+`project_run`, `delivery_run`, `codingagent`, `codingagent_fallback`,
+`codingagent_model` and `codingagent_reasoning_effort`. The runner ignores
+them on unprivileged jobs too, including resumed jobs and profile defaults.
+Such jobs run under the operator's `REFINER_USER_SOLVER_COMMAND_POLICY_MODE`
+(default `strict`). Admin and service jobs keep their choices.
+
 ## Settings
 
 | Variable | Default | Meaning |
@@ -266,6 +321,7 @@ Pushes are fast-forward only. There are two exceptions:
 | `GITHUB_API_URL` | empty | GitHub Enterprise API base that the delivery GitHub Actions gate may send a server-held GitHub token to, besides `https://api.github.com`. It needs `REFINER_JOB_ENV_PASSTHROUGH` to reach jobs. |
 | `REFINER_COMMAND_ENV_PASSTHROUGH` | empty | Extra variables for project commands. Use it for non-secret toolchain settings only. |
 | `REFINER_JOB_PATH` | interpreter dir + `/usr/local/{cargo/,}bin`, `/usr/{s,}bin`, `/{s,}bin` | `PATH` for project commands |
+| `REFINER_USER_SOLVER_COMMAND_POLICY_MODE` | `strict` | Solver command policy for jobs from ordinary users (`strict` or `standard`) |
 | `REFINER_PROCESS_NON_DUMPABLE` | `1` for the server and job runners | Set to `0` to allow core dumps and same-user `ptrace` (debugging only) |
 | `SOLVER_COMMAND_MAX_TIMEOUT_SEC` | `1800` | Upper bound on any project command's timeout |
 | `SOLVER_COMMAND_RLIMITS` | `1` | Set to `0` to turn the resource-limit launcher off |

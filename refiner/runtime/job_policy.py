@@ -179,6 +179,47 @@ def strip_reserved_payload_keys(payload: MutableMapping[str, Any]) -> None:
         payload.pop(key, None)
 
 
+#: Payload keys that decide how much a job may execute: the solver's command
+#: policy, running the project's commands, running a delivery pipeline's
+#: stage commands, and coding-agent CLIs (which run shell commands outside
+#: the solver's policy).  Only privileged submitters may set
+#: them (REFINER-G04); for everyone else the server decides.
+EXECUTION_PAYLOAD_KEYS = (
+    "solver_command_policy_mode",
+    "project_run",
+    "delivery_run",
+    "codingagent",
+    "codingagent_fallback",
+    "codingagent_model",
+    "codingagent_reasoning_effort",
+)
+
+
+def strip_execution_payload_keys(payload: MutableMapping[str, Any], *, trust: Any) -> List[str]:
+    """Remove :data:`EXECUTION_PAYLOAD_KEYS` from an unprivileged payload.
+
+    Returns the keys removed.  Privileged payloads are left alone.
+    """
+    if is_privileged_trust(trust):
+        return []
+    removed = [key for key in EXECUTION_PAYLOAD_KEYS if key in payload]
+    for key in removed:
+        payload.pop(key, None)
+    return removed
+
+
+def user_command_policy_mode(env: Optional[Mapping[str, str]] = None) -> str:
+    """The solver command policy for unprivileged jobs.
+
+    ``REFINER_USER_SOLVER_COMMAND_POLICY_MODE`` (``strict`` or ``standard``)
+    is the operator's choice; it defaults to ``strict``.  A user's payload or
+    profile setting never changes it.
+    """
+    source = env if env is not None else os.environ
+    value = str(source.get("REFINER_USER_SOLVER_COMMAND_POLICY_MODE") or "").strip().lower()
+    return value if value in {"standard", "strict"} else "strict"
+
+
 def stamp_job_trust(
     payload: MutableMapping[str, Any],
     *,
@@ -557,6 +598,9 @@ __all__: Sequence[str] = (
     "normalize_trust",
     "is_privileged_trust",
     "strip_reserved_payload_keys",
+    "EXECUTION_PAYLOAD_KEYS",
+    "strip_execution_payload_keys",
+    "user_command_policy_mode",
     "stamp_job_trust",
     "job_trust",
     "sign_job_value",
