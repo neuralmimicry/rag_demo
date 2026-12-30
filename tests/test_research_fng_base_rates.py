@@ -254,7 +254,7 @@ def test_document_stays_ascii_short_and_one_chunk(tmp_path) -> None:
     # tests/test_research_evidence_window.py.
     assert len(text.encode("utf-8")) <= mf.FEAR_GREED_MAX_BYTES, len(text)
     assert "; last 8 from " in text and "Run: day 40" in text
-    assert text.endswith("Data from alternative.me; prices: Binance public market data.")
+    assert text.endswith("Data from alternative.me; prices: Binance spot REST API klines.")
     index = RagIndex.build(name="crypto", documents=[items[0].document()])
     assert len(index.chunks) == 1
 

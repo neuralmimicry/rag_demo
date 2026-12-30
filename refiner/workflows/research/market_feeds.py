@@ -12,7 +12,7 @@ the normal versioned RAG publication path:
 * the alternative.me Crypto Fear & Greed Index (free API; commercial use allowed;
   "Data from alternative.me" attribution is requested and is kept in the text),
   with historical base rates for the current reading's label computed from the
-  index history and Binance public market data (see ``fng_base_rates``);
+  index history and Binance spot REST API klines (see ``fng_base_rates``);
 * Federal Reserve Board press releases (public domain; cite the Board);
 * European Central Bank press releases (free use; cite the ECB);
 * CFTC press and enforcement releases (US government works);
@@ -515,7 +515,7 @@ def parse_fear_greed(feed: FeedSpec, payload: bytes, base_rates: Optional[BaseRa
             extra = None
     if extra:
         lines.extend(extra)
-        lines.append("Data from alternative.me; prices: Binance public market data.")
+        lines.append("Data from alternative.me; prices: Binance spot REST API klines.")
     else:
         lines.append("Data from alternative.me (https://alternative.me/crypto/fear-and-greed-index/).")
     item = FeedItem(

@@ -12,9 +12,15 @@ Sources:
 
 * the full alternative.me index history (free API; commercial use allowed;
   "Data from alternative.me");
-* Binance public market data (spot klines, no key).
+* Binance spot REST API klines (``/api/v3/klines`` on api.binance.com, with
+  the data-api.binance.vision REST mirror as fallback; no key). This is the
+  REST API, not the data.binance.vision bulk archive, whose dataset terms
+  differ.
 
-Only derived aggregates reach the RAG document, for internal advisory use.
+Only derived aggregates reach the RAG document, for internal advisory use: the
+refresher writes only to managed trading indexes (Gail's service index), and
+RAG queries are scoped to the caller's own indexes, so customers never see
+these numbers.
 Raw klines stay in a local cache so later runs fetch only the new candles.
 
 Everything in the generated text is computed from the data. The sentences that
