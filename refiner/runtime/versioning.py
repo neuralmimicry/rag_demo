@@ -10,6 +10,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
+from refiner.runtime.git_safety import run_git
+
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 PYPROJECT_PATH = PROJECT_ROOT / "pyproject.toml"
@@ -70,7 +72,7 @@ def _parse_major_minor(version_text: str) -> Tuple[int, int]:
 
 def _git_output(*args: str) -> str:
     try:
-        completed = subprocess.run(
+        completed = run_git(
             ["git", *args],
             cwd=str(PROJECT_ROOT),
             check=True,

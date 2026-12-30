@@ -33,6 +33,7 @@ from refiner.project_solver import _find_workspace_venv, run_project_solver
 from refiner.language_detector import detect_languages
 from refiner.repo_context import RepoIndex
 from refiner.repo_context import DEFAULT_IGNORED_DIRS
+from refiner.runtime.git_safety import run_git
 from refiner.workflows.solver.sandbox import build_command_env, run_bounded
 from refiner.runtime.env import in_refiner_job, job_user_secret, normalize_endpoint
 
@@ -185,7 +186,7 @@ def _git_version(project_root: str) -> Optional[str]:
     ]
     for cmd in commands:
         try:
-            result = subprocess.run(
+            result = run_git(
                 cmd,
                 capture_output=True,
                 text=True,
@@ -1191,7 +1192,7 @@ def _recent_git_changes(project_root: str, max_files: int = 8) -> List[str]:
     if not os.path.isdir(project_root):
         return []
     try:
-        result = subprocess.run(
+        result = run_git(
             ["git", "-C", project_root, "status", "--porcelain"],
             capture_output=True,
             text=True,
@@ -1214,7 +1215,7 @@ def _recent_git_changes(project_root: str, max_files: int = 8) -> List[str]:
     if paths:
         return paths
     try:
-        result = subprocess.run(
+        result = run_git(
             ["git", "-C", project_root, "diff", "--name-only", "HEAD~1"],
             capture_output=True,
             text=True,
@@ -1353,7 +1354,7 @@ def _is_production_rollout_stage(stage: PipelineStage) -> bool:
 
 def _git_output(project_root: str, args: List[str]) -> Optional[str]:
     try:
-        result = subprocess.run(
+        result = run_git(
             ["git", "-C", project_root, *args],
             capture_output=True,
             text=True,

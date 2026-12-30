@@ -301,6 +301,19 @@ RUN set -eux; \
     mkdir -p "${REFINER_JOB_DIR}" /tmp/refiner; \
     rm -rf /var/lib/apt/lists/*
 
+# Server-side git carries a job's push credential while that job's commands
+# run as the same user.  The kernel starts a program this user cannot read
+# as non-dumpable, so its /proc environment, file descriptors and memory are
+# closed to other processes of the user (REFINER-G04).  Only ELF binaries
+# change; git's shell and Perl helpers must stay readable to run.
+RUN set -eux; \
+    for f in /usr/bin/git /usr/lib/git-core/*; do \
+        if [ -f "$f" ] && [ ! -L "$f" ] && [ "$(head -c 4 "$f" | tail -c 3)" = "ELF" ]; then \
+            chmod 0711 "$f"; \
+        fi; \
+    done; \
+    stat -c '%a %n' /usr/bin/git /usr/lib/git-core/git-remote-http
+
 COPY --from=builder /opt/venv /opt/venv
 COPY --from=builder /src ${APP_HOME}
 COPY --from=builder /usr/local/bin/nvidia-smi /usr/local/bin/nvidia-smi

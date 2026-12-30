@@ -21,6 +21,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from refiner.capability_analyzer import analyse_repo
+from refiner.runtime.git_safety import run_git
 
 logger = logging.getLogger(__name__)
 
@@ -383,7 +384,7 @@ def _git_available() -> bool:
 def _git_cmd(args: List[str], cwd: Optional[str] = None, timeout: int = 30) -> Tuple[bool, str]:
     """Run a git command and return ``(ok, combined_output)``."""
     try:
-        proc = subprocess.run(
+        proc = run_git(
             args,
             cwd=cwd,
             check=True,

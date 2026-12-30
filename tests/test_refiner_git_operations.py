@@ -1,3 +1,4 @@
+import base64
 import subprocess
 from types import SimpleNamespace
 
@@ -35,33 +36,16 @@ def test_git_commands_have_a_finite_configurable_timeout(monkeypatch):
     assert captured["timeout"] == 180.0
 
 
-def test_git_askpass_helper_supplies_username_and_password(tmp_path):
-    env = refiner_web.JobManager._git_env(
-        object.__new__(refiner_web.JobManager),
-        "deployment-token",
-        str(tmp_path),
-    )
-    helper = env["GIT_ASKPASS"]
+def test_git_credential_reaches_only_github_and_no_server_secret(monkeypatch):
+    monkeypatch.setenv("REFINER_SECRET_KEY", "server-secret")
+    env = refiner_web.JobManager._git_env(object.__new__(refiner_web.JobManager), "deployment-token")
 
-    username = subprocess.run(
-        [helper, "Username for 'https://github.com':"],
-        env=env,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    password = subprocess.run(
-        [helper, "Password for 'https://github.com':"],
-        env=env,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-
-    assert username.stdout.strip() == "x-access-token"
-    assert password.stdout.strip() == "deployment-token"
-    with open(helper, encoding="utf-8") as handle:
-        assert "deployment-token" not in handle.read()
+    assert "REFINER_SECRET_KEY" not in env
+    assert "GIT_ASKPASS_TOKEN" not in env and env["GIT_ASKPASS"] == ""
+    pairs = {env[f"GIT_CONFIG_KEY_{i}"]: env[f"GIT_CONFIG_VALUE_{i}"] for i in range(int(env["GIT_CONFIG_COUNT"]))}
+    header = pairs["http.https://github.com/.extraHeader"]
+    assert header.startswith("Authorization: Basic ")
+    assert base64.b64decode(header.split()[-1]).decode() == "x-access-token:deployment-token"
 
 
 def test_git_timeout_is_reported_as_a_failed_command(monkeypatch):
