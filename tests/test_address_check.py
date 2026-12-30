@@ -1,4 +1,4 @@
-"""The form of an e-mail address, and the job message that is sent to it."""
+"""The form of an e-mail address, and the message that is sent to it when a job ends."""
 
 from __future__ import annotations
 
@@ -63,3 +63,47 @@ def test_job_message_is_not_sent_to_other_text(monkeypatch, address):
     assert sent == []
     assert job.notified_at is None
     assert job.notification_error == "Invalid notification email."
+
+
+def test_job_message_has_one_line_for_each_fact(monkeypatch):
+    messages = []
+
+    class Server:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def ehlo(self):
+            pass
+
+        def send_message(self, message):
+            messages.append(message)
+
+    settings = dict(host="mail.example.test", port=25, timeout=5, use_ssl=False, use_tls=False, user="", password="")
+    monkeypatch.setattr(refiner_web, "_smtp_config", lambda: {**settings, "sender": "refiner@example.test"})
+    monkeypatch.setattr(refiner_web.smtplib, "SMTP", Server)
+    monkeypatch.setattr(refiner_web, "_is_user_active", lambda _owner: False)
+    monkeypatch.setattr(refiner_web.Job, "persist", lambda _job, **_kwargs: None)
+    job = refiner_web.Job(job_id="address-test", payload={"workflow": "jira_stats"}, owner="jo")
+    job.status, job.project_name, job.exit_code = "failed", "Demo", 1
+    job.notify_email = "jo@example.test"
+    job.finished_at = "2026-01-01T00:00:00Z"
+
+    refiner_web.manager._maybe_notify(job)
+
+    (message,) = messages
+    assert (message["To"], message["Subject"]) == ("jo@example.test", "Refiner job failed: Demo")
+    assert message.get_content().splitlines() == [
+        "Refiner job update:",
+        "- Job ID: address-test",
+        "- Project: Demo",
+        "- Workflow: jira_stats",
+        "- Status: failed",
+        "- Finished: 2026-01-01T00:00:00Z",
+        "- Exit Code: 1",
+    ]

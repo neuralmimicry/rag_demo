@@ -13437,7 +13437,7 @@ def _job_notification_body(job: "Job") -> str:
     ]
     if job.exit_code is not None:
         lines.append(f"- Exit Code: {job.exit_code}")
-    return "\\n".join(lines)
+    return "\n".join(lines)
 
 
 def _notify_portal_usage(job: "Job") -> None:
