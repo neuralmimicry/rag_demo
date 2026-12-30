@@ -8476,13 +8476,22 @@ class JobManager:
                 branch=str(branch),
                 commit_sha=commit_sha,
                 token=token,
-                timeout_sec=float(job.payload.get("github_actions_timeout_sec") or 900),
+                # Without an explicit wait the gate waits as long as each
+                # workflow's own recent runs took on this repository.
+                timeout_sec=(
+                    float(job.payload["github_actions_timeout_sec"])
+                    if job.payload.get("github_actions_timeout_sec")
+                    else None
+                ),
                 poll_interval_sec=float(job.payload.get("github_actions_poll_interval_sec") or 10),
             )
             repo_info["github_actions"] = actions_report
             if actions_report.get("enabled") and actions_report.get("succeeded") is not True:
+                # A build with no verdict yet is still unproven, so the job
+                # does not pass; the message says it is pending, not failed.
+                state = "pending" if actions_report.get("pending") else "failed"
                 raise RuntimeError(
-                    "GitHub Actions build gate failed: "
+                    f"GitHub Actions build gate {state}: "
                     + str(actions_report.get("reason") or "unknown failure")
                 )
         fork_org = job.repo_info.get("fork_org")
