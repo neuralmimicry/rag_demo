@@ -139,6 +139,7 @@ from refiner.runtime.job_policy import (
     validate_user_extra_args,
 )
 from refiner.workflows.delivery.github_actions import verify_repository_builds
+from refiner.workflows.research.feed_integrity import challenger_from_env as _feed_integrity_from_env
 from refiner.workflows.research.market_feeds import (
     FeedsConfig as ResearchFeedsConfig,
     ResearchFeedRefresher,
@@ -20464,12 +20465,21 @@ def _build_research_feed_refresher(env: Optional[Dict[str, str]] = None) -> Opti
             metadata_store=deps.get_rag_metadata_store(),
         )
 
+    version = get_version_info()
+    integrity = _feed_integrity_from_env(
+        os.environ if env is None else env,
+        rag_root=rag_store.root,
+        feeds=config.feeds,
+        hurdle_pct=config.base_rates.hurdle_pct,
+        version=f"{version.get('build', '')}+{version.get('commit_short', 'unknown')}",
+    )
     return ResearchFeedRefresher(
         config,
         rag_root=rag_store.root,
         load_index=_load,
         publish=_publish,
         prune=_prune,
+        integrity=integrity,
     )
 
 

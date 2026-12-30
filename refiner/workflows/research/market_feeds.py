@@ -892,9 +892,15 @@ class ResearchFeedRefresher:
         prune: Optional[Callable[[str, str, str, int], None]] = None,
         fetch: Callable[[str], bytes] = http_fetch,
         clock: Callable[[], float] = time.time,
+        integrity: Any = None,
     ):
         self.config = config
         self.rag_root = rag_root
+        # Report-only challenger (feed_integrity.FeedIntegrityChallenger): it
+        # audits each owner's index after a cycle and never changes it.
+        self.integrity = integrity
+        self._last_readings: Optional[List[Reading]] = None
+        self._last_fresh: Dict[str, List[FeedItem]] = {}
         self._load_index = load_index
         self._publish = publish
         self._prune = prune
@@ -945,13 +951,41 @@ class ResearchFeedRefresher:
     def fetch_all(self) -> Tuple[Dict[str, List[FeedItem]], Dict[str, str]]:
         fresh: Dict[str, List[FeedItem]] = {}
         failed: Dict[str, str] = {}
+        self._last_readings = None
         for feed in self.config.feeds:
             try:
                 base_rates = self.base_rates.block if self.base_rates is not None else None
-                fresh[feed.feed_id] = parse_feed(feed, self._fetch(feed.url), base_rates)
+                payload = self._fetch(feed.url)
+                fresh[feed.feed_id] = parse_feed(feed, payload, base_rates)
+                if feed.kind == "fear_greed":
+                    # Kept for the integrity challenger's recompute.
+                    self._last_readings = parse_fear_greed_readings(payload)
             except Exception as exc:
                 failed[feed.feed_id] = f"{type(exc).__name__}: {str(exc)[:160]}"
         return fresh, failed
+
+    def audit_owners(self, owners: Sequence[str]) -> None:
+        """Run the integrity challenger over each owner's live index (report only)."""
+
+        if self.integrity is None:
+            return
+        name = self.config.index_name
+        for owner in owners:
+            try:
+                index = self._load_index(owner, name)
+                if index is None or not _index_is_ours(index):
+                    continue
+                items = items_from_index(index)
+                self.integrity.audit(
+                    owner,
+                    name,
+                    items,
+                    content_hash(items),
+                    readings=self._last_readings,
+                    source_items=self._last_fresh,
+                )
+            except Exception as exc:  # never let a check break the refresh loop
+                logger.warning("research feeds: integrity audit failed: %s: %s", type(exc).__name__, str(exc)[:160])
 
     def run_once(self) -> RefreshReport:
         with self._lock:
@@ -960,9 +994,12 @@ class ResearchFeedRefresher:
             if not owners:
                 return report
             fresh, report.failed = self.fetch_all()
+            self._last_fresh = fresh
             report.fetched = {feed_id: len(items) for feed_id, items in fresh.items()}
             if not fresh:
                 logger.warning("research feeds: every feed failed: %s", report.failed)
+                # Staleness matters most when nothing could be fetched.
+                self.audit_owners(owners)
                 return report
             now = self._clock()
             for owner in owners:
@@ -971,6 +1008,7 @@ class ResearchFeedRefresher:
                 except Exception as exc:
                     report.skipped[owner] = f"publish failed: {type(exc).__name__}: {str(exc)[:160]}"
                     logger.warning("research feeds: refresh failed for one owner: %s", exc)
+            self.audit_owners(owners)
             if report.published:
                 logger.info(
                     "research feeds: published %s; fetched %s; failed %s",
