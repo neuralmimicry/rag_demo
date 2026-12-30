@@ -294,6 +294,74 @@ def test_starter_repo_with_deployment_token_must_be_new(manager, monkeypatch):
     assert calls["clone"] == []
 
 
+def _delivery_payload(**overrides):
+    """A job payload shaped like the ones Conductor sends for a work item."""
+
+    payload = {
+        "workflow": "project_solver",
+        "source": "execution",
+        "project_name": "Conductor Task :: Restore observability coverage for Tracey",
+        "requirements_text": "REQ-001: restore observability coverage for Tracey.",
+        "work_branch": "conductor/restore-tracey-coverage",
+        "delivery_stage": "development",
+        "protected_rollout": {"required": False, "targets": ["tracey"], "delivery_stage": "development"},
+    }
+    payload.update(overrides)
+    return payload
+
+
+@requires_flask
+def test_delivery_job_without_a_repository_never_gets_a_starter_repo(manager):
+    mgr, calls = manager
+    job = _job("service", owner="refiner", payload=_delivery_payload())
+    with pytest.raises(ValueError, match="missing repository context.*tracey"):
+        mgr._prepare_repo(job)
+    # Refused before any repository was created or cloned.
+    assert calls["clone"] == []
+    assert [call for call in calls["http"] if call[0] != "GET"] == []
+    assert job.repo_info == {}
+
+
+@requires_flask
+def test_delivery_contract_without_targets_is_still_refused(manager):
+    mgr, calls = manager
+    payload = _delivery_payload()
+    payload.pop("protected_rollout")
+    job = _job("service", owner="refiner", payload=payload)
+    with pytest.raises(ValueError, match="an existing service"):
+        mgr._maybe_create_starter_repo(job)
+    assert calls["clone"] == []
+
+
+@requires_flask
+def test_delivery_job_may_still_ask_for_a_new_project(manager, monkeypatch):
+    mgr, calls = manager
+    fake_http = refiner_web._http_request_with_retry
+
+    def new_repo_http(method, url, **kwargs):
+        if method == "GET" and url.endswith("/repos/neuralmimicry/fresh-service-refiner"):
+            calls["http"].append((method, url, None))
+            return _Resp(404)
+        return fake_http(method, url, **kwargs)
+
+    monkeypatch.setattr(refiner_web, "_http_request_with_retry", new_repo_http)
+    job = _job("service", owner="refiner", payload=_delivery_payload(create_project=True, project_name="fresh-service"))
+    assert mgr._maybe_create_starter_repo(job) is True
+    assert job.repo_info["source"] == "starter"
+    assert calls["clone"][0][0] == "https://github.com/neuralmimicry/fresh-service-refiner.git"
+
+
+def test_delivery_contract_targets_reads_only_controller_keys():
+    targets = refiner_web._delivery_contract_targets if HAS_REAL_FLASK else None
+    if targets is None:
+        pytest.skip("Flask integration tests require a real Flask runtime")
+    assert targets({"workflow": "project_solver", "project_name": "demo"}) is None
+    assert targets({"protected_rollout": {"targets": ["gail", " ", "repository:x"]}}) == ["gail", "repository:x"]
+    assert targets({"delivery_stage": "uat"}) == []
+    assert targets({"deployment_automation": {"kind": "ansible"}}) == []
+    assert targets({"delivery_stage": "", "protected_rollout": {}}) is None
+
+
 @requires_flask
 def test_starter_repo_created_by_this_job_can_be_reused(manager):
     mgr, calls = manager
