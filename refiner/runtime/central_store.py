@@ -511,41 +511,60 @@ class PostgresUserStore:
             return
         if self.has_users():
             return
-        self.create_user(admin_user, admin_pass, role="admin", email=admin_email)
+        try:
+            self.create_first_admin(admin_user, admin_pass, email=admin_email)
+        except ValueError as exc:
+            # Another instance was faster.
+            if str(exc) != "setup_not_allowed":
+                raise
+
+    @staticmethod
+    def _insert_local_user(conn: Any, username: str, password_hash: str, role: str, email: Optional[str]) -> None:
+        created = conn.execute(
+            """
+            INSERT INTO nm_users (
+                username,
+                password_hash,
+                role,
+                email,
+                external,
+                provider,
+                subject,
+                created_at,
+                updated_at,
+                metadata
+            ) VALUES (%s, %s, %s, %s, FALSE, NULL, NULL, NOW(), NOW(), '{}'::jsonb)
+            ON CONFLICT (username) DO NOTHING
+            RETURNING username
+            """,
+            (username, password_hash, role, email),
+        ).fetchone()
+        if not created:
+            raise ValueError("user_exists")
 
     def create_user(self, username: str, password: str, role: str = "user", email: Optional[str] = None) -> None:
+        """Create a local account. An existing account is never replaced."""
         username = str(username or "").strip()
         if not username:
             raise ValueError("username is required")
         password_hash = generate_password_hash(password)
         with self.store.pool.connection() as conn:
             with conn.transaction():
-                conn.execute(
-                    """
-                    INSERT INTO nm_users (
-                        username,
-                        password_hash,
-                        role,
-                        email,
-                        external,
-                        provider,
-                        subject,
-                        created_at,
-                        updated_at,
-                        metadata
-                    ) VALUES (%s, %s, %s, %s, FALSE, NULL, NULL, NOW(), NOW(), '{}'::jsonb)
-                    ON CONFLICT (username) DO UPDATE
-                    SET password_hash = EXCLUDED.password_hash,
-                        role = EXCLUDED.role,
-                        email = COALESCE(EXCLUDED.email, nm_users.email),
-                        external = FALSE,
-                        provider = NULL,
-                        issuer = NULL,
-                        subject = NULL,
-                        updated_at = NOW()
-                    """,
-                    (username, password_hash, role or "user", email),
-                )
+                self._insert_local_user(conn, username, password_hash, role or "user", email)
+
+    def create_first_admin(self, username: str, password: str, email: Optional[str] = None) -> None:
+        """Create the administrator of an empty installation, once."""
+        username = str(username or "").strip()
+        if not username:
+            raise ValueError("username is required")
+        password_hash = generate_password_hash(password)
+        with self.store.pool.connection() as conn:
+            with conn.transaction():
+                # Nobody else can add an account between the check and the insert.
+                conn.execute("LOCK TABLE nm_users IN SHARE ROW EXCLUSIVE MODE")
+                if conn.execute("SELECT 1 AS found FROM nm_users LIMIT 1").fetchone():
+                    raise ValueError("setup_not_allowed")
+                self._insert_local_user(conn, username, password_hash, "admin", email)
 
     def upsert_external_user(
         self,

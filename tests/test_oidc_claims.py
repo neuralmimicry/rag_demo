@@ -3,19 +3,16 @@
 The provider is a stand-in: RSA keys made for the test run, served through the
 HTTP helper Refiner uses. No request leaves the process.
 
-The account tests use the file store. Set ``REFINER_TEST_POSTGRES_DSN`` to a
-disposable database to run them on PostgreSQL as well; its ``public`` schema is
-wiped before every test.
+The account tests run on the file store, and on PostgreSQL when it is available;
+see ``account_stores.py``.
 """
 
 from __future__ import annotations
 
 import base64
 import json
-import os
 import threading
 import time
-from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
 
 import flask
@@ -27,8 +24,8 @@ if not hasattr(flask.Flask, "test_client"):
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
+from account_stores import STORES, open_accounts
 from refiner import refiner_web
-from refiner.runtime import central_store
 
 ISSUER = "https://idp.example.test"
 CLIENT_ID = "refiner-test-client"
@@ -349,58 +346,15 @@ def test_extra_parameters_cannot_replace_our_own(client, provider, signed_in, mo
     assert sorted(name for name in own if sent.get(name) in (None, "replaced")) == []
 
 
-class _Accounts:
-    """A real, empty user store, and the audit entries written beside it."""
-
-    def __init__(self, users, pool=None):
-        self.users = users
-        self.pool = pool
-        self.audit = []
-
-    def get(self, name):
-        if self.pool:
-            with self.pool.connection() as conn:
-                row = conn.execute("SELECT * FROM nm_users WHERE username = %s", (name,)).fetchone()
-            return dict(row) if row else None
-        entry = self.users.users.get(name)
-        return dict(entry) if entry else None
-
-    def clear(self, name, field):
-        if self.pool:
-            with self.pool.connection() as conn:
-                conn.execute(f"UPDATE nm_users SET {field} = NULL WHERE username = %s", (name,))
-        else:
-            del self.users.users[name][field]
-
-
-@pytest.fixture(params=["file", "postgres"])
+@pytest.fixture(params=STORES)
 def accounts(request, client, monkeypatch, tmp_path):
-    pool = None
-    if request.param == "file":
-        accounts = _Accounts(refiner_web.UserStore(str(tmp_path / "users.json")))
-    else:
-        dsn = os.getenv("REFINER_TEST_POSTGRES_DSN", "").strip()
-        if not dsn:
-            pytest.skip("REFINER_TEST_POSTGRES_DSN is not set")
-        from psycopg.rows import dict_row
-        from psycopg_pool import ConnectionPool
-
-        pool = ConnectionPool(dsn, min_size=2, max_size=4, kwargs={"row_factory": dict_row}, open=True)
-        with pool.connection() as conn:
-            conn.execute("DROP SCHEMA IF EXISTS public CASCADE")
-            conn.execute("CREATE SCHEMA public")
-            for statement in central_store.SCHEMA_STATEMENTS:
-                if "TABLE IF NOT EXISTS nm_users (" in statement or "ALTER TABLE nm_users" in statement:
-                    conn.execute(statement)
-        accounts = _Accounts(central_store.PostgresUserStore(SimpleNamespace(pool=pool)), pool)
-    monkeypatch.setattr(refiner_web, "user_store", accounts.users)
-    monkeypatch.setattr(refiner_web, "OIDC_USERNAME_CLAIM", "preferred_username")
-    monkeypatch.setattr(
-        refiner_web, "_audit_event", lambda action, **entry: accounts.audit.append((action, entry["status"], entry))
-    )
-    yield accounts
-    if pool:
-        pool.close()
+    with open_accounts(request.param, tmp_path) as accounts:
+        monkeypatch.setattr(refiner_web, "user_store", accounts.users)
+        monkeypatch.setattr(refiner_web, "OIDC_USERNAME_CLAIM", "preferred_username")
+        monkeypatch.setattr(
+            refiner_web, "_audit_event", lambda action, **entry: accounts.audit.append((action, entry["status"], entry))
+        )
+        yield accounts
 
 
 def _identity(account):

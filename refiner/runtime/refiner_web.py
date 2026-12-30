@@ -2655,30 +2655,40 @@ class UserStore:
         admin_user = (os.getenv("REFINER_ADMIN_USER") or "").strip()
         admin_pass = (os.getenv("REFINER_ADMIN_PASS") or "").strip()
         admin_email = (os.getenv("REFINER_ADMIN_EMAIL") or "").strip()
-        if not admin_user or not admin_pass:
+        if not admin_user or not admin_pass or self.has_users():
             return
-        with self.lock:
-            if self.users:
-                return
-            self.users[admin_user] = {
-                "password": generate_password_hash(admin_pass),
-                "created_at": _now_iso(),
-                "role": "admin",
-            }
-            if admin_email:
-                self.users[admin_user]["email"] = admin_email
-            self._write()
+        try:
+            self.create_first_admin(admin_user, admin_pass, email=admin_email or None)
+        except ValueError as exc:
+            # Somebody else was faster.
+            if str(exc) != "setup_not_allowed":
+                raise
+
+    def _add_local_user(self, username: str, password_hash: str, role: str, email: Optional[str]) -> None:
+        self.users[username] = {
+            "password": password_hash,
+            "created_at": _now_iso(),
+            "role": role,
+        }
+        if email:
+            self.users[username]["email"] = email
+        self._write()
 
     def create_user(self, username: str, password: str, role: str = "user", email: Optional[str] = None) -> None:
+        """Create a local account. An existing account is never replaced."""
+        password_hash = generate_password_hash(password)
         with self.lock:
-            self.users[username] = {
-                "password": generate_password_hash(password),
-                "created_at": _now_iso(),
-                "role": role,
-            }
-            if email:
-                self.users[username]["email"] = email
-            self._write()
+            if username in self.users:
+                raise ValueError("user_exists")
+            self._add_local_user(username, password_hash, role, email)
+
+    def create_first_admin(self, username: str, password: str, email: Optional[str] = None) -> None:
+        """Create the administrator of an empty installation, once."""
+        password_hash = generate_password_hash(password)
+        with self.lock:
+            if self.users:
+                raise ValueError("setup_not_allowed")
+            self._add_local_user(username, password_hash, "admin", email)
 
     def upsert_external_user(
         self,
@@ -9322,6 +9332,28 @@ if CENTRAL_STORE is not None:
     CENTRAL_STORE.bootstrap_from_env((os.getenv("REFINER_ADMIN_USER") or "").strip())
 
 
+def _create_account(username: str, password: str, *, email: str) -> bool:
+    """Create a normal local account; ``False`` when the name is taken."""
+    try:
+        user_store.create_user(username, password, role="user", email=email or None)
+    except ValueError as exc:
+        if str(exc) != "user_exists":
+            raise
+        return False
+    return True
+
+
+def _create_first_admin(username: str, password: str, *, email: str) -> bool:
+    """Create the first administrator; ``False`` when there already are accounts."""
+    try:
+        user_store.create_first_admin(username, password, email=email or None)
+    except ValueError as exc:
+        if str(exc) != "setup_not_allowed":
+            raise
+        return False
+    return True
+
+
 def _rehydrate_job_manager_from_disk() -> None:
     """Best-effort startup pass to ensure persisted jobs are visible in memory."""
     before = len(manager.jobs)
@@ -14739,10 +14771,9 @@ def register() -> Response:
             error = f"Password must be at least {PASSWORD_MIN_LEN} characters."
         elif confirm and password != confirm:
             error = "Passwords do not match."
-        elif user_store.get_user(username):
+        elif not _create_account(username, password, email=email):
             error = "That username is already in use."
         else:
-            user_store.create_user(username, password, role="user", email=email)
             session["user"] = username
             session.pop("login_next", None)
             _record_identity_event(
@@ -15187,7 +15218,8 @@ def api_setup() -> Response:
         return jsonify({"error": "password_mismatch", "details": "Passwords do not match."}), 400
     if email and not EMAIL_RE.match(email):
         return jsonify({"error": "invalid_email", "details": "Enter a valid email address."}), 400
-    user_store.create_user(username, password, role="admin", email=email or None)
+    if not _create_first_admin(username, password, email=email):
+        return jsonify({"error": "setup_not_allowed"}), 409
     session["user"] = username
     session.pop("login_next", None)
     _record_identity_event(
@@ -15251,9 +15283,8 @@ def api_register() -> Response:
         ), 400
     if confirm and password != confirm:
         return jsonify({"error": "password_mismatch", "details": "Passwords do not match."}), 400
-    if user_store.get_user(username):
+    if not _create_account(username, password, email=email):
         return jsonify({"error": "user_exists", "details": "That username is already in use."}), 409
-    user_store.create_user(username, password, role="user", email=email)
     session["user"] = username
     session.pop("login_next", None)
     _record_identity_event(
@@ -16919,8 +16950,9 @@ def setup() -> Response:
             error = f"Password must be at least {PASSWORD_MIN_LEN} characters."
         elif password != confirm:
             error = "Passwords do not match."
+        elif not _create_first_admin(username, password, email=email):
+            return redirect(url_for("login", next=next_path))
         else:
-            user_store.create_user(username, password, role="admin", email=email or None)
             session["user"] = username
             _record_identity_event(
                 username,
