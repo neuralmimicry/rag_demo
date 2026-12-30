@@ -198,12 +198,12 @@ class FeedItem:
     text: str = ""
     # When a pinned item was last put in force. Not part of the content hash.
     updated_unix: Optional[int] = None
+    # feed_guard reasons: the text reads like an instruction to a model.
+    flags: Tuple[str, ...] = ()
 
     @property
     def pinned(self) -> bool:
         return self.item_id == _fear_greed_item_id(self.feed_id)
-    # feed_guard reasons: the text reads like an instruction to a model.
-    flags: Tuple[str, ...] = ()
 
     def document(self) -> RagDocument:
         metadata: Dict[str, Any] = {
@@ -360,6 +360,9 @@ def guard_fields(raw_title: Any, raw_summary: Any) -> Tuple[str, str, Tuple[str,
     template tokens and role or directive labels are neutralised, and it is
     then cleaned as before. The drop rule (``_looks_like_injection``) reads the
     result, which is the text the advisor would see.
+
+    A text without a flag stays as the feed wrote it, except for invisible
+    format characters: a guard that finds nothing does not change the evidence.
     """
 
     title_raw, title_flags = feed_guard.inspect(str(raw_title or ""))
@@ -367,7 +370,16 @@ def guard_fields(raw_title: Any, raw_summary: Any) -> Tuple[str, str, Tuple[str,
     title = _clean_text(feed_guard.defang_labels(title_raw), limit=TITLE_MAX_CHARS)
     summary = _clean_text(feed_guard.defang_labels(summary_raw), limit=SUMMARY_MAX_CHARS)
     found = set(title_flags) | set(summary_flags)
+    if not found and not _looks_like_injection(title, summary):
+        title = _visible_text(raw_title, limit=TITLE_MAX_CHARS)
+        summary = _visible_text(raw_summary, limit=SUMMARY_MAX_CHARS)
     return title, summary, tuple(reason for reason in feed_guard.REASONS if reason in found)
+
+
+def _visible_text(raw: Any, *, limit: int) -> str:
+    text = _clean_text(raw, limit=limit)
+    visible = feed_guard.strip_invisible(text)[0]
+    return text if visible == text else _WHITESPACE_RE.sub(" ", visible).strip()
 
 
 # ---------------------------------------------------------------------------
