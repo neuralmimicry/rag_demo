@@ -8,6 +8,7 @@ import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional
 
+from refiner.ai.outcome_events import record_verdict
 from refiner.llm_providers import LLMError
 
 from assistant_pipeline.cache import (
@@ -3619,7 +3620,15 @@ def _structured_project_plan(
 
         parsed = deps.extract_json_payload(getattr(response, "text", ""))
         if not isinstance(parsed, dict):
+            record_verdict(
+                response,
+                check="structured_plan_json",
+                verdict="fail",
+                detail="the answer held no JSON object",
+                evidence={"answer_chars": len(str(getattr(response, "text", "") or ""))},
+            )
             raise ServiceError("invalid_llm_response", payload={"details": str(getattr(response, "text", ""))[:400]})
+        record_verdict(response, check="structured_plan_json", verdict="pass")
 
         plan_details = _normalise_project_plan_response(
             deps,

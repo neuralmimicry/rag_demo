@@ -1104,6 +1104,43 @@ def test_execution_plan_uses_governed_prompt_and_builds_job_payload() -> None:
     }
 
 
+@pytest.mark.parametrize(
+    "text, verdict",
+    [
+        (json.dumps({"summary": "Fix it.", "steps": ["Fix it."], "project_name": "Fixer"}), "pass"),
+        ("I was still thinking when the budget ran out", "fail"),
+    ],
+)
+def test_execution_plan_records_whether_the_answer_was_a_json_plan(monkeypatch, text, verdict) -> None:
+    from refiner.ai import outcome_events
+    from refiner.llm_providers import register_event_callback, unregister_event_callback
+
+    monkeypatch.delenv("REFINER_EVENTS_FILE", raising=False)
+    response = _FakeLLMResponse(text=text)
+    response.call_id = "call-plan-1"
+    provider = _FakeProvider(response=response)
+    deps, _state = _build_dependencies(provider=provider)
+    deps = replace(
+        deps,
+        extract_json_payload=lambda value: json.loads(value) if str(value or "").lstrip().startswith("{") else None,
+    )
+    seen: List[Dict[str, Any]] = []
+    register_event_callback(seen.append)
+    try:
+        if verdict == "pass":
+            assistant_service.execution_plan(deps, user="alice", payload={"prompt": "Fix it."})
+        else:
+            with pytest.raises(ServiceError, match="invalid_llm_response"):
+                assistant_service.execution_plan(deps, user="alice", payload={"prompt": "Fix it."})
+    finally:
+        unregister_event_callback(seen.append)
+
+    verdicts = [event for event in seen if event.get("type") == outcome_events.EVENT_VERDICT]
+    assert [(event["call_id"], event["check"], event["verdict"]) for event in verdicts] == [
+        ("call-plan-1", "structured_plan_json", verdict)
+    ]
+
+
 def test_assistant_requirements_redacts_reply_text_when_output_policy_is_enabled() -> None:
     provider = _FakeProvider(response=_FakeLLMResponse(text="Email alice@example.com or call +44 7712 345678."))
     deps, state = _build_dependencies(
