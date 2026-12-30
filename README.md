@@ -1289,7 +1289,11 @@ Refiner can use an OIDC provider for SSO. Configure via environment variables:
 16. `REFINER_OIDC_ALLOWED_REDIRECT_URIS=https://your-frontend/oidc/callback` to allow the SPA redirect URI.
 17. `REFINER_OIDC_ALLOWED_AUDIENCES=spa-client-id` if the SPA uses a different client ID.
 
-Every ID token must carry `iss`, `aud` and `exp`. `iss` must equal the issuer, and `aud` must contain the client ID or an allowed audience. A browser sign-in also needs the `nonce` that Refiner sent. The signature is always checked.
+Every ID token must carry `iss`, `aud`, `exp` and `sub`. `iss` must equal the issuer, and `aud` must contain the client ID or an allowed audience. A browser sign-in also needs the `nonce` that Refiner sent. The signature is always checked.
+
+The first OIDC sign-in creates the account. From then on the account belongs to the issuer and subject it was created with. A sign-in with the same name and any other identity changes nothing: the API answers 409 `account_conflict`, the browser returns to the login page, and the audit log gets an entry.
+
+`REFINER_OIDC_ADMIN_DOMAINS` applies to the `email` claim, and only when the provider also sends `email_verified`. For a provider that does not send it, use `REFINER_OIDC_ADMIN_GROUPS`.
 
 Compatibility aliases:
 - `NM_AUTH_MODE` and `NM_OIDC_*` are also accepted to align SSO configuration across NeuralMimicry services.

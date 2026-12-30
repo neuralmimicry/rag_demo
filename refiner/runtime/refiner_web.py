@@ -205,6 +205,7 @@ from refiner.refiner_central_store import (
     PostgresSessionRoomStore,
     PostgresTodoDocumentStore,
     create_central_store_from_env,
+    same_external_identity,
 )
 from refiner.refiner_settings import (
     SettingsValidationError,
@@ -1800,8 +1801,11 @@ def _read_audit_entries(limit: int = 60, actions: Optional[List[str]] = None) ->
 def _oidc_role_from_claims(claims: Dict[str, Any]) -> str:
     if not claims:
         return "user"
-    email = claims.get(OIDC_EMAIL_CLAIM) or claims.get("email")
-    if isinstance(email, str) and OIDC_ADMIN_DOMAINS:
+    # The provider's ``email_verified`` is about the standard ``email`` claim.
+    # Some providers send it as text.
+    email = claims.get("email")
+    verified = claims.get("email_verified")
+    if isinstance(email, str) and (verified is True or verified == "true") and OIDC_ADMIN_DOMAINS:
         domain = email.split("@")[-1].lower() if "@" in email else ""
         if domain and domain in {d.lower() for d in OIDC_ADMIN_DOMAINS}:
             return "admin"
@@ -2269,6 +2273,9 @@ def _require_oidc_claims(payload: Dict[str, Any], *, nonce: Optional[str]) -> No
     # Written so that NaN, which Python's JSON parser accepts, is refused too.
     if not (time.time() - OIDC_JWT_LEEWAY <= exp < float("inf")):
         raise RuntimeError("OIDC token expired.")
+    subject = payload.get("sub")
+    if not isinstance(subject, str) or not subject:
+        raise RuntimeError("OIDC subject missing.")
     if nonce is not None and (not nonce or payload.get("nonce") != nonce):
         raise RuntimeError("OIDC nonce mismatch.")
 
@@ -2334,6 +2341,9 @@ def _oidc_maybe_enrich_claims(
     # Use the answer only when it is about the person the ID token names.
     subject = claims.get("sub")
     if isinstance(info_data, dict) and isinstance(subject, str) and subject and info_data.get("sub") == subject:
+        if info_data.get("email", claims.get("email")) != claims.get("email"):
+            # ``email_verified`` in the ID token is about the address in the ID token.
+            claims.pop("email_verified", None)
         claims.update(info_data)
     return claims
 
@@ -2677,17 +2687,25 @@ class UserStore:
         role: str = "user",
         email: Optional[str] = None,
         provider: str = "oidc",
+        issuer: Optional[str] = None,
         subject: Optional[str] = None,
     ) -> None:
+        """Create the account, or update it if it already is this external identity."""
+        if not (provider and issuer and subject):
+            raise ValueError("external_identity_incomplete")
         with self.lock:
+            if username in self.users and not same_external_identity(
+                self.users[username], provider=provider, issuer=issuer, subject=subject
+            ):
+                raise ValueError("external_identity_conflict")
             entry = self.users.get(username, {})
             if "created_at" not in entry:
                 entry["created_at"] = _now_iso()
             entry["role"] = role
             entry["external"] = True
             entry["provider"] = provider
-            if subject:
-                entry["subject"] = subject
+            entry["issuer"] = issuer
+            entry["subject"] = subject
             if email:
                 entry["email"] = email
             self.users[username] = entry
@@ -14873,7 +14891,20 @@ def oidc_callback() -> Response:
     email = claims.get(OIDC_EMAIL_CLAIM) if isinstance(claims.get(OIDC_EMAIL_CLAIM), str) else None
     role = _oidc_role_from_claims(claims)
     subject = claims.get("sub") if isinstance(claims.get("sub"), str) else None
-    user_store.upsert_external_user(username, role=role, email=email, provider="oidc", subject=subject)
+    try:
+        user_store.upsert_external_user(
+            username,
+            role=role,
+            email=email,
+            provider="oidc",
+            issuer=OIDC_ISSUER.rstrip("/"),
+            subject=subject,
+        )
+    except ValueError as exc:
+        if str(exc) != "external_identity_conflict":
+            raise
+        _audit_event("oidc_callback", actor=None, status="failed", details={"error": str(exc), "username": username})
+        return redirect(url_for("login"))
     session["user"] = username
     _record_identity_event(
         username,
@@ -14975,7 +15006,20 @@ def api_oidc_exchange() -> Response:
     email = claims.get(OIDC_EMAIL_CLAIM) if isinstance(claims.get(OIDC_EMAIL_CLAIM), str) else None
     role = _oidc_role_from_claims(claims)
     subject = claims.get("sub") if isinstance(claims.get("sub"), str) else None
-    user_store.upsert_external_user(username, role=role, email=email, provider="oidc", subject=subject)
+    try:
+        user_store.upsert_external_user(
+            username,
+            role=role,
+            email=email,
+            provider="oidc",
+            issuer=OIDC_ISSUER.rstrip("/"),
+            subject=subject,
+        )
+    except ValueError as exc:
+        if str(exc) != "external_identity_conflict":
+            raise
+        _audit_event("oidc_exchange", actor=None, status="failed", details={"error": str(exc), "username": username})
+        return jsonify({"error": "account_conflict"}), 409
     session["user"] = username
     _record_identity_event(
         username,

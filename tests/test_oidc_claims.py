@@ -1,14 +1,21 @@
-"""The OIDC sign-in accepts a token only if every configured claim is in it.
+"""The OIDC sign-in: which tokens it accepts, and which account they open.
 
 The provider is a stand-in: RSA keys made for the test run, served through the
 HTTP helper Refiner uses. No request leaves the process.
+
+The account tests use the file store. Set ``REFINER_TEST_POSTGRES_DSN`` to a
+disposable database to run them on PostgreSQL as well; its ``public`` schema is
+wiped before every test.
 """
 
 from __future__ import annotations
 
 import base64
 import json
+import os
+import threading
 import time
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
 
 import flask
@@ -21,6 +28,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from refiner import refiner_web
+from refiner.runtime import central_store
 
 ISSUER = "https://idp.example.test"
 CLIENT_ID = "refiner-test-client"
@@ -198,6 +206,9 @@ def test_complete_token_signs_in(client, provider, signed_in, changes):
         pytest.param({"exp": True}, id="expiry true"),
         pytest.param({"exp": float("nan")}, id="expiry NaN"),
         pytest.param({"exp": int(time.time()) - 3600}, id="expired"),
+        pytest.param({"sub": MISSING}, id="no subject"),
+        pytest.param({"sub": ""}, id="empty subject"),
+        pytest.param({"sub": 1}, id="subject not text"),
     ],
 )
 def test_incomplete_or_wrong_claim_is_refused(client, provider, signed_in, changes):
@@ -336,3 +347,220 @@ def test_extra_parameters_cannot_replace_our_own(client, provider, signed_in, mo
     sent = _start_login(client)
     assert sent["prompt"] == "login"
     assert sorted(name for name in own if sent.get(name) in (None, "replaced")) == []
+
+
+class _Accounts:
+    """A real, empty user store, and the audit entries written beside it."""
+
+    def __init__(self, users, pool=None):
+        self.users = users
+        self.pool = pool
+        self.audit = []
+
+    def get(self, name):
+        if self.pool:
+            with self.pool.connection() as conn:
+                row = conn.execute("SELECT * FROM nm_users WHERE username = %s", (name,)).fetchone()
+            return dict(row) if row else None
+        entry = self.users.users.get(name)
+        return dict(entry) if entry else None
+
+    def clear(self, name, field):
+        if self.pool:
+            with self.pool.connection() as conn:
+                conn.execute(f"UPDATE nm_users SET {field} = NULL WHERE username = %s", (name,))
+        else:
+            del self.users.users[name][field]
+
+
+@pytest.fixture(params=["file", "postgres"])
+def accounts(request, client, monkeypatch, tmp_path):
+    pool = None
+    if request.param == "file":
+        accounts = _Accounts(refiner_web.UserStore(str(tmp_path / "users.json")))
+    else:
+        dsn = os.getenv("REFINER_TEST_POSTGRES_DSN", "").strip()
+        if not dsn:
+            pytest.skip("REFINER_TEST_POSTGRES_DSN is not set")
+        from psycopg.rows import dict_row
+        from psycopg_pool import ConnectionPool
+
+        pool = ConnectionPool(dsn, min_size=2, max_size=4, kwargs={"row_factory": dict_row}, open=True)
+        with pool.connection() as conn:
+            conn.execute("DROP SCHEMA IF EXISTS public CASCADE")
+            conn.execute("CREATE SCHEMA public")
+            for statement in central_store.SCHEMA_STATEMENTS:
+                if "TABLE IF NOT EXISTS nm_users (" in statement or "ALTER TABLE nm_users" in statement:
+                    conn.execute(statement)
+        accounts = _Accounts(central_store.PostgresUserStore(SimpleNamespace(pool=pool)), pool)
+    monkeypatch.setattr(refiner_web, "user_store", accounts.users)
+    monkeypatch.setattr(refiner_web, "OIDC_USERNAME_CLAIM", "preferred_username")
+    monkeypatch.setattr(
+        refiner_web, "_audit_event", lambda action, **entry: accounts.audit.append((action, entry["status"], entry))
+    )
+    yield accounts
+    if pool:
+        pool.close()
+
+
+def _identity(account):
+    return tuple(account[key] for key in ("external", "provider", "issuer", "subject"))
+
+
+def _signed_in_user(client):
+    with client.session_transaction() as session:
+        return session.get("user")
+
+
+def test_same_person_gets_the_same_account(client, provider, accounts, monkeypatch):
+    monkeypatch.setattr(refiner_web, "OIDC_ADMIN_GROUPS", ["operators"])
+    assert _exchange(client, provider.sign(preferred_username="alex")).status_code == 200
+    first = accounts.get("alex")
+    assert _identity(first) == (True, "oidc", ISSUER, "subject-1")
+    assert first["role"] == "user"
+    token = provider.sign(preferred_username="alex", iss=f"{ISSUER}/", groups=["operators"], email="new@example.test")
+    assert _exchange(client, token).status_code == 200
+    second = accounts.get("alex")
+    assert _identity(second) == _identity(first)
+    assert (second["role"], second["email"]) == ("admin", "new@example.test")
+    assert second["created_at"] == first["created_at"]
+
+
+def _local_account(accounts):
+    accounts.users.create_user("alex", "Local-Passw0rd-1", role="user", email="local@example.test")
+
+
+def _external_account(**changes):
+    identity = {"provider": "oidc", "issuer": ISSUER, "subject": "subject-1", **changes}
+    return lambda accounts: accounts.users.upsert_external_user("alex", email="other@example.test", **identity)
+
+
+def _external_account_without(field):
+    """An account as an earlier version stored it."""
+
+    def create(accounts):
+        _external_account()(accounts)
+        accounts.clear("alex", field)
+
+    return create
+
+
+other_accounts = pytest.mark.parametrize(
+    "create",
+    [
+        pytest.param(_local_account, id="local account"),
+        pytest.param(_external_account(subject="subject-2"), id="another subject"),
+        pytest.param(_external_account(subject="SUBJECT-1"), id="subject in other case"),
+        pytest.param(_external_account(issuer="https://other.example.test"), id="another issuer"),
+        pytest.param(_external_account(provider="other"), id="another provider"),
+        pytest.param(_external_account_without("subject"), id="no stored subject"),
+        pytest.param(_external_account_without("issuer"), id="no stored issuer"),
+    ],
+)
+
+
+def _assert_only_refusal(accounts, action):
+    assert [(name, status) for name, status, _entry in accounts.audit] == [(action, "failed")]
+    assert accounts.audit[0][2]["details"] == {"error": "external_identity_conflict", "username": "alex"}
+
+
+@other_accounts
+def test_exchange_does_not_open_another_account(client, provider, accounts, monkeypatch, create):
+    monkeypatch.setattr(refiner_web, "OIDC_ADMIN_GROUPS", ["operators"])
+    create(accounts)
+    before = accounts.get("alex")
+    response = _exchange(client, provider.sign(preferred_username="alex", groups=["operators"]))
+    assert (response.status_code, response.get_json()) == (409, {"error": "account_conflict"})
+    assert _signed_in_user(client) is None
+    assert accounts.get("alex") == before
+    _assert_only_refusal(accounts, "oidc_exchange")
+
+
+@other_accounts
+def test_callback_does_not_open_another_account(client, provider, accounts, monkeypatch, create):
+    monkeypatch.setattr(refiner_web, "OIDC_ADMIN_GROUPS", ["operators"])
+    create(accounts)
+    before = accounts.get("alex")
+    sent = _start_login(client)
+    provider.id_token = provider.sign(nonce=sent["nonce"], preferred_username="alex", groups=["operators"])
+    _callback(client, sent["state"])
+    assert _signed_in_user(client) is None
+    assert accounts.get("alex") == before
+    _assert_only_refusal(accounts, "oidc_callback")
+
+
+def test_two_first_sign_ins_for_one_name(accounts):
+    """Whoever is second is refused, however close together the two are."""
+    for attempt in range(20):
+        name = f"person-{attempt}"
+        start = threading.Barrier(2)
+        results = {}
+
+        def sign_in(subject, name=name, start=start, results=results):
+            start.wait(timeout=10)
+            try:
+                accounts.users.upsert_external_user(name, provider="oidc", issuer=ISSUER, subject=subject)
+                results[subject] = "created"
+            except ValueError as exc:
+                results[subject] = str(exc)
+
+        threads = [threading.Thread(target=sign_in, args=(subject,)) for subject in ("subject-1", "subject-2")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        assert sorted(results.values()) == ["created", "external_identity_conflict"]
+        winner = next(subject for subject, result in results.items() if result == "created")
+        assert accounts.get(name)["subject"] == winner
+
+
+@pytest.mark.parametrize("missing", ["issuer", "subject"])
+def test_store_needs_the_whole_identity(accounts, missing):
+    with pytest.raises(ValueError, match="external_identity_incomplete"):
+        _external_account(**{missing: ""})(accounts)
+    assert accounts.get("alex") is None
+
+
+@pytest.mark.parametrize(
+    ("changes", "expected"),
+    [
+        pytest.param({"email_verified": True}, "admin", id="verified"),
+        pytest.param({"email_verified": "true"}, "admin", id="verified, as text"),
+        pytest.param({}, "user", id="claim missing"),
+        pytest.param({"email_verified": False}, "user", id="not verified"),
+        pytest.param({"email_verified": "false"}, "user", id="not verified, as text"),
+        pytest.param({"email_verified": 1}, "user", id="number"),
+        pytest.param({"email_verified": True, "email": "person@other.test"}, "user", id="another domain"),
+        pytest.param({"groups": ["operators"]}, "admin", id="admin group"),
+    ],
+)
+def test_admin_domain_needs_a_verified_address(client, provider, signed_in, monkeypatch, changes, expected):
+    monkeypatch.setattr(refiner_web, "OIDC_ADMIN_DOMAINS", ["example.test"])
+    monkeypatch.setattr(refiner_web, "OIDC_ADMIN_GROUPS", ["operators"])
+    assert _exchange(client, provider.sign(**changes)).status_code == 200
+    assert [details["role"] for _name, details in signed_in] == [expected]
+
+
+def test_admin_domain_reads_the_standard_address(client, provider, signed_in, monkeypatch):
+    monkeypatch.setattr(refiner_web, "OIDC_ADMIN_DOMAINS", ["example.test"])
+    monkeypatch.setattr(refiner_web, "OIDC_EMAIL_CLAIM", "mail")
+    token = provider.sign(mail="person@example.test", email="person@other.test", email_verified=True)
+    assert _exchange(client, token).status_code == 200
+    assert [details["role"] for _name, details in signed_in] == ["user"]
+
+
+@pytest.mark.parametrize(
+    ("userinfo", "expected"),
+    [
+        pytest.param({"email": "person@example.test"}, "user", id="new address"),
+        pytest.param({"email": "person@example.test", "email_verified": True}, "admin", id="new address, verified"),
+        pytest.param({"name": "Person"}, "user", id="no address"),
+    ],
+)
+def test_verified_address_from_userinfo(client, provider, signed_in, monkeypatch, userinfo, expected):
+    monkeypatch.setattr(refiner_web, "OIDC_ADMIN_DOMAINS", ["example.test"])
+    monkeypatch.setattr(refiner_web, "OIDC_USE_USERINFO", True)
+    provider.userinfo = {"sub": "subject-1", **userinfo}
+    token = provider.sign(email="person@other.test", email_verified=True)
+    assert _exchange(client, token, access_token="access-1").status_code == 200
+    assert [details["role"] for _name, details in signed_in] == [expected]
