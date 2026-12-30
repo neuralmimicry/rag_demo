@@ -2044,3 +2044,103 @@ def test_assistant_rag_mcp_refuses_when_retrieval_coverage_remains_insufficient(
         "citation_bind",
         "output_guard",
     ]
+
+
+# -- structured plan output budget ---------------------------------------------
+
+
+_PLAN_JSON = json.dumps(
+    {
+        "summary": "Stabilise the release verification path.",
+        "steps": ["Audit the failing seam.", "Fix it.", "Run the targeted tests."],
+        "requirements_text": "Requirements Register:\n- REQ-001: Fix the failing release verification path.\n",
+        "project_name": "Release Stabiliser",
+    }
+)
+
+
+class _ReasoningProvider:
+    """A reasoning model: it thinks before it writes, and both use output tokens.
+
+    When ``max_tokens`` runs out before the thinking ends, the answer is empty,
+    which is what a reasoning model returns when generation stops mid-thought.
+    """
+
+    def __init__(self, *, context_window: int, thinking_tokens: int):
+        self.context_window = context_window
+        self.thinking_tokens = thinking_tokens
+        self.calls: List[Dict[str, Any]] = []
+
+    def get_context_window(self) -> int:
+        return self.context_window
+
+    def predict(self, **kwargs):
+        self.calls.append(kwargs)
+        answer_tokens = len(_PLAN_JSON) // 3 + 1
+        budget = kwargs.get("max_tokens")
+        if budget is not None and budget < self.thinking_tokens + answer_tokens:
+            return _FakeLLMResponse(text="")
+        return _FakeLLMResponse(text=_PLAN_JSON)
+
+
+def _plan(provider, **payload):
+    import dataclasses
+
+    deps, _state = _build_dependencies(provider=provider, opencode_available=True)
+    # Like the runtime's extractor: no JSON in the answer is None, not an error.
+    deps = dataclasses.replace(deps, extract_json_payload=lambda text: json.loads(text) if text else None)
+    return assistant_service.execution_plan(
+        deps,
+        user="alice",
+        payload={"prompt": "Stabilise the release gate.", "conversation_id": "conv-budget", **payload},
+    )
+
+
+def test_reasoning_model_has_room_to_finish_the_plan_json() -> None:
+    # A Qwen4-sized window and a plan that needs 6,000 tokens of thinking.
+    provider = _ReasoningProvider(context_window=32_768, thinking_tokens=6_000)
+    result = _plan(provider)
+    assert result.payload["project_name"] == "Release Stabiliser"
+    budget = provider.calls[0]["max_tokens"]
+    assert budget > 6_000 + len(_PLAN_JSON) // 3
+    assert budget < 32_768
+
+
+def test_the_old_fixed_budget_ended_the_same_model_mid_thought() -> None:
+    provider = _ReasoningProvider(context_window=32_768, thinking_tokens=6_000)
+    with pytest.raises(assistant_service.ServiceError) as excinfo:
+        _plan(provider, max_tokens=900)
+    assert excinfo.value.code == "invalid_llm_response"
+
+
+def test_plan_budget_follows_the_window_and_the_prompt() -> None:
+    from refiner.ai.specialists import gail
+
+    system = "Plan the change. Return only valid JSON."
+    messages = [{"role": "user", "content": "x" * 3_000}]
+    small = assistant_service.structured_plan_output_budget(
+        _ReasoningProvider(context_window=16_384, thinking_tokens=0), system=system, messages=messages
+    )
+    large = assistant_service.structured_plan_output_budget(
+        _ReasoningProvider(context_window=131_072, thinking_tokens=0), system=system, messages=messages
+    )
+    # The same room Gail computes before compacting a prompt: the window less
+    # the prompt estimate, the safety margin and the headroom.
+    prompt_tokens = -(-(len(system) + 3_000) // gail.gail_prompt_chars_per_token())
+    reserved = gail.gail_prompt_safety_margin_tokens() + gail.gail_prompt_headroom_tokens()
+    assert small == 16_384 - reserved - prompt_tokens
+    assert large == 131_072 - reserved - prompt_tokens
+    longer = assistant_service.structured_plan_output_budget(
+        _ReasoningProvider(context_window=16_384, thinking_tokens=0),
+        system=system,
+        messages=[{"role": "user", "content": "x" * 30_000}],
+    )
+    assert longer < small
+    # A request that sends the whole budget never makes Gail compact the prompt.
+    assert gail.bound_output_tokens_for_context(small, system=system, messages=messages, context_window=16_384) == small
+
+
+def test_caller_budget_still_wins() -> None:
+    provider = _ReasoningProvider(context_window=32_768, thinking_tokens=0)
+    _plan(provider, max_tokens=4_000)
+    assert provider.calls[0]["max_tokens"] == 4_000

@@ -3462,6 +3462,27 @@ def _build_project_solver_job_payload(
     return job_payload
 
 
+def structured_plan_output_budget(provider: Any, *, system: str, messages: List[Dict[str, Any]]) -> int:
+    """Output budget for a structured plan: all the room the model's window leaves.
+
+    Planning routes are answered by reasoning models, which spend output
+    tokens thinking before they write the JSON. A fixed 900-token budget
+    ended every Qwen4 attempt mid-thought, so Gail exhausted each provider
+    and returned its degraded fallback instead of a plan. The budget is
+    instead whatever the provider's context window leaves after this prompt,
+    estimated the way Gail estimates it before compacting a prompt, so it
+    grows with the model's window and shrinks with the prompt.
+    """
+
+    from refiner.ai.specialists.gail import output_room_for_context
+
+    try:
+        window = int(provider.get_context_window())
+    except Exception:
+        window = 0
+    return output_room_for_context(system=system, messages=messages, context_window=window)
+
+
 def _structured_project_plan(
     deps: AssistantPipelineDependencies,
     *,
@@ -3569,15 +3590,20 @@ def _structured_project_plan(
             )
         user_text = user_text_builder(prompt, memory_references)
 
+        plan_messages = [{"role": "user", "content": deps.json_dumps(user_text)}]
+        plan_system = system_builder(decision)
+        max_tokens = payload.get("max_tokens")
+        if max_tokens is None:
+            max_tokens = structured_plan_output_budget(provider, system=plan_system, messages=plan_messages)
         stage_started = time.monotonic()
         response = _predict_with_capacity(
             deps,
             provider,
             owner=user,
-            messages=[{"role": "user", "content": deps.json_dumps(user_text)}],
-            system=system_builder(decision),
+            messages=plan_messages,
+            system=plan_system,
             temperature=payload.get("temperature", 0.2),
-            max_tokens=payload.get("max_tokens", 900),
+            max_tokens=max_tokens,
             reasoning_effort=reasoning_effort,
         )
         trace.record_span(
@@ -3586,6 +3612,7 @@ def _structured_project_plan(
             metadata={
                 "provider": str(getattr(response, "provider", None) or settings.get("provider") or ""),
                 "model": str(getattr(response, "model", None) or settings.get("model") or ""),
+                "max_tokens": max_tokens,
             },
         )
 
