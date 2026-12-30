@@ -290,3 +290,26 @@ def test_the_challenger_is_off_only_when_asked(tmp_path):
     assert on.ledger.path == str(tmp_path / ".challenges" / "research-feed-integrity.jsonl")
     assert fi.challenger_from_env({"REFINER_RESEARCH_FEED_INTEGRITY": "0"}, rag_root=str(tmp_path),
                                   feeds=FEEDS, hurdle_pct=0.5, version="v") is None
+
+
+def test_the_ledger_token_never_reaches_a_job_or_its_commands():
+    from refiner.runtime.llm_access import build_job_runtime_env
+    from refiner.workflows.solver import sandbox
+
+    token = "REFINER_CONDUCTOR_CHALLENGES_TOKEN"
+    # Even an operator passthrough that names it, or a prefix that covers it,
+    # does not let it through.
+    process_env = {
+        "PATH": "/usr/bin",
+        token: "server-ledger-token",
+        "REFINER_JOB_ENV_PASSTHROUGH": f"{token},REFINER_*",
+        "REFINER_COMMAND_ENV_PASSTHROUGH": f"{token},REFINER_*",
+    }
+    env = build_job_runtime_env("alice", settings={}, role="user", secret_env={}, process_env=process_env)
+    assert token not in env
+    assert "server-ledger-token" not in env.values()
+    assert token not in sandbox.build_command_env(source=env)
+    # A user's secret under the same name stays in the inert namespace.
+    env = build_job_runtime_env("alice", settings={}, role="user", secret_env={token: "users-own"}, process_env=process_env)
+    assert token not in env
+    assert env["REFINER_USER_SECRET__" + token] == "users-own"
