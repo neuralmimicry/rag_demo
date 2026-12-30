@@ -186,6 +186,44 @@ Each command also runs under these limits:
   file size and open files, plus no core dumps and an optional address-space
   limit.
 
+The solver's command policy (`refiner/workflows/solver/command_policy.py`)
+also refuses the following in every mode (REFINER-G05):
+
+- **Live-system clients.** `psql` and other database shells, `ansible` and
+  `ansible-playbook` (except an inline-inventory `--syntax-check`),
+  `systemctl`, `journalctl`, `kubectl`, `k3s`, `helm`, `crictl`, `ssh`, `scp`,
+  `nc`, `socat`, `telnet`, `nmap`, `ipmitool` and similar. A job works on
+  repository files, not on running systems.
+- **Private destinations.** Network clients (`curl`, `wget`, `httpie`, `xh`,
+  `aria2c`) and URLs in inline `python -c`/`node -e` code may not target:
+  - loopback, RFC 1918, link-local (including cloud metadata), CGNAT or
+    unique-local addresses, including legacy IPv4 spellings such as `127.1`
+    or `2130706433`;
+  - cluster and local names (`*.svc`, `*.cluster.local`, `*.local`,
+    `*.internal`);
+  - names without a dot that do not resolve;
+  - names that resolve to any such address.
+
+  The client options that pick a destination themselves (`--resolve`,
+  `--connect-to`, `--unix-socket`, proxies, config files, input lists) are
+  refused too, and so are proxy variables set in the command.
+- **Loopback ports.** A loopback port is allowed only when nothing listens on
+  it yet, or when a process descended from this job's runner holds it, such
+  as a dev server the solver started. A port held by a non-dumpable process
+  (the web server) or by another job is refused.
+- **Paths.** A path argument (`/x`, `~/x`, `../x`, `--opt=/x`, `-I/x`, or a
+  relative name that exists) must resolve, symlinks included, inside one of
+  these: the project, the command's working directory, the job's home and
+  temporary directories, or the read-only toolchain (`/usr`, `/bin`, `/lib*`,
+  `/opt`, the interpreter prefix, `/etc/ssl`, the Rust, Java and Go homes).
+
+These checks read the command line only. Code that a command runs, such as a
+test suite or a build script, is not inspected. Only an OS sandbox and a
+network policy contain that (see [What this does not do](#what-this-does-not-do)).
+Destination checks resolve names when the policy runs, so a name that changes
+address between the check and the connection is caught only by network
+policy.
+
 Coding-agent CLIs (Codex, OpenCode) keep the runner's `HOME` and the one LLM
 key they need. They lose the Gail, Atlassian, search and `REFINER_*` settings.
 
