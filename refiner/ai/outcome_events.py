@@ -323,6 +323,8 @@ def job_outcome_cause(
         return _PLANNER_CAUSES.get(str(planner_failure.get("type") or ""), "no_steps")
     if _count(summary.get("unresolved_verification_failures")) > 0:
         return "verification_unresolved"
+    if "live_evidence_required" in (summary.get("completion_blockers") or []) and not summary.get("needs_more_iterations"):
+        return "needs_live_evidence"
     if summary.get("needs_more_iterations") or _count(summary.get("incomplete_sources")) > 0:
         return "incomplete"
     return "failed_other"

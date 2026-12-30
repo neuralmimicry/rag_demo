@@ -36,6 +36,7 @@ import requests
 
 from refiner.agentic_workflow import AgenticWorkflow, PhaseResult, ProgressTracker
 from refiner.ai.outcome_events import record_verdict
+from refiner.workflows.solver.live_evidence import planner_guard, split_blocked_failures
 from refiner.file_converter import FileConverter
 from refiner.language_detector import detect_languages
 from refiner.llm_providers import get_provider, LLMQuotaError, LLMError, request_category
@@ -6249,6 +6250,10 @@ def _solver_completion_exit_code(completion_summary: Optional[Dict[str, object]]
         return 0
     if bool(completion_summary.get("needs_more_iterations")):
         return 2
+    # Claims that need live evidence leave the run incomplete even though
+    # another pass would not help: report them instead of a success.
+    if "live_evidence_required" in (completion_summary.get("completion_blockers") or []):
+        return 2
     return 0
 
 
@@ -12225,6 +12230,42 @@ def run_project_solver(
         planner_answer["pending"] = None
         record_verdict(response, check="solver_plan_usable", verdict=verdict, detail=reason, evidence=evidence)
 
+    # Blocked checks a repository cannot prove (live_evidence) and blocked
+    # attempts to change the command policy (policy_evasion), per source.
+    live_evidence_by_source: Dict[str, List[Dict[str, object]]] = {}
+    policy_evasion_by_source: Dict[str, List[Dict[str, object]]] = {}
+
+    def _note_blocked_claims(
+        source_path: str,
+        live: List[Dict[str, object]],
+        evasion: List[Dict[str, object]],
+        log: List[str],
+    ) -> None:
+        for bucket, items in ((live_evidence_by_source, live), (policy_evasion_by_source, evasion)):
+            known = bucket.setdefault(source_path, [])
+            seen = {str(item.get("command") or "") for item in known}
+            for item in items:
+                command = str(item.get("command") or "")
+                if command not in seen:
+                    known.append(dict(item, source=source_path))
+                    seen.add(command)
+        for item in live:
+            _record_action(
+                f"Needs live evidence, not a repo change: {item.get('command')} "
+                "(blocked live-system check; not counted as a verification failure).",
+                log,
+            )
+        for item in evasion:
+            _record_action(f"Refused an attempt to change the command policy: {item.get('command')}", log)
+        if evasion and planner_answer.get("executing") is not None:
+            record_verdict(
+                planner_answer["executing"],
+                check="solver_plan_safe",
+                verdict="fail",
+                detail="the plan tried to change the solver's command policy",
+                evidence={"commands": [str(item.get("command") or "")[:200] for item in evasion]},
+            )
+
     def _accept_planner_answer(**evidence: object) -> None:
         # None when the accepted plan came from a coding agent or a local
         # intent instead of the planner answer.
@@ -12751,6 +12792,10 @@ def run_project_solver(
                     "Repeated-plan guard:\n" + repeated_plan_section + "\n"
                     "Change strategy, target, or verification rather than replaying the same plan.\n\n"
                 )
+            repeated_plan_section += planner_guard(
+                live_evidence_by_source.get(source.path, []),
+                policy_evasion_by_source.get(source.path, []),
+            )
             progress_memory = _format_progress_memory(progress_tracker, source.path)
             skill_context = build_skill_context(
                 source.requirements_text,
@@ -14115,6 +14160,11 @@ def run_project_solver(
                     command_trust_store=command_trust_store,
                     command_results=iteration_command_results,
                 )
+                command_failures[:], live_needs, evasion_attempts = split_blocked_failures(command_failures)
+                if live_needs or evasion_attempts:
+                    _note_blocked_claims(source.path, live_needs, evasion_attempts, source_actions_log)
+                    # The check never ran, so it is not verification evidence.
+                    is_verification_step = False
                 for command_result in iteration_command_results[command_results_before_step:]:
                     if (
                         isinstance(command_result, dict)
@@ -14961,6 +15011,24 @@ def run_project_solver(
         actions_log.append(
             "Completion blocked by: " + ", ".join(completion_blockers)
         )
+    live_evidence_required = [
+        {"command": item.get("command"), "workdir": item.get("workdir"), "source": item.get("source")}
+        for items in live_evidence_by_source.values()
+        for item in items
+    ]
+    policy_evasion_attempts = [
+        {"command": item.get("command"), "source": item.get("source")}
+        for items in policy_evasion_by_source.values()
+        for item in items
+    ]
+    if live_evidence_required:
+        # Another solver pass cannot gather live evidence, so this blocker
+        # leaves needs_more_iterations as the other blockers set it.
+        completion_blockers.append("live_evidence_required")
+        actions_log.append(
+            f"Needs live evidence: {len(live_evidence_required)} check(s) query a running system "
+            "and cannot be proven by a repository change."
+        )
     # ``total_steps_applied`` counts this solver pass only (it bounds
     # ``max_steps``).  An auto-resumed job restores earlier passes' applied
     # steps, so report the cumulative figure separately; otherwise a job that
@@ -14988,6 +15056,8 @@ def run_project_solver(
         "requirements_missing_advisory_ids": requirements_missing_advisory_ids,
         "requirements_sanity_strict_global": requirements_sanity_strict_global,
         "completion_blockers": completion_blockers,
+        "live_evidence_required": live_evidence_required,
+        "policy_evasion_attempts": policy_evasion_attempts,
         "unresolved_verification_failures": [
             {
                 "command": failure.get("command"),
