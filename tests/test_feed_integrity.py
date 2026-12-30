@@ -180,8 +180,9 @@ def test_tampered_fear_greed_figures_are_refuted():
 
     relabelled = _fng_item(readings)
     relabelled.title = relabelled.title.replace("Extreme Fear", "Greed")
-    verdict, evidence = fi.fear_greed_checks(relabelled, readings, hurdle_pct=0.5)[fi.CLAIM_FNG_RECOMPUTE]
-    assert verdict == fi.REFUTED and "reading" in evidence["mismatches"]
+    verdict, evidence = fi.fear_greed_checks(relabelled, readings, hurdle_pct=0.5)[fi.CLAIM_FNG_READING]
+    assert verdict == fi.REFUTED and evidence["source"] == f"{readings[-1][1]} ({readings[-1][2]})"
+    assert fi.fear_greed_checks(_fng_item(readings), readings, hurdle_pct=0.5)[fi.CLAIM_FNG_READING][0] == fi.UPHELD
 
 
 def test_fear_greed_without_readings_or_base_rates_is_inconclusive():
@@ -190,7 +191,12 @@ def test_fear_greed_without_readings_or_base_rates_is_inconclusive():
     assert {v for v, _ in fi.fear_greed_checks(item, None, hurdle_pct=0.5).values()} == {fi.INCONCLUSIVE}
     plain = _fng_item(readings)
     plain.text = plain.text.split("\n")[0]
-    assert fi.fear_greed_checks(plain, readings, hurdle_pct=0.5)[fi.CLAIM_FNG_RECOMPUTE][0] == fi.INCONCLUSIVE
+    results = fi.fear_greed_checks(plain, readings, hurdle_pct=0.5)
+    assert results[fi.CLAIM_FNG_RECOMPUTE][0] == fi.INCONCLUSIVE
+    # Without base rates the reading is still judged (R3b found it was not).
+    assert results[fi.CLAIM_FNG_READING][0] == fi.UPHELD
+    plain.title = plain.title.replace(f": {readings[-1][1]} (", f": {(readings[-1][1] + 50) % 101} (")
+    assert fi.fear_greed_checks(plain, readings, hurdle_pct=0.5)[fi.CLAIM_FNG_READING][0] == fi.REFUTED
 
 
 # -- records and the challenger ------------------------------------------------------------

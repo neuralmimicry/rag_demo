@@ -59,6 +59,7 @@ _EVIDENCE_ITEMS = 20
 
 CLAIM_FNG_CURRENT = "the Fear & Greed document carries the newest reading"
 CLAIM_FNG_RECOMPUTE = "the Fear & Greed run figures recompute from the readings"
+CLAIM_FNG_READING = "the Fear & Greed document's reading matches the source's reading for its date"
 
 
 def _iso(ts: float) -> str:
@@ -148,19 +149,22 @@ def fear_greed_checks(
     *,
     hurdle_pct: float,
 ) -> Dict[str, Tuple[str, Dict[str, Any]]]:
-    """Two claims: the document is current, and its run figures recompute."""
+    """Three claims: the document is current, its reading matches the source, and
+    its run figures recompute. The reading is judged even when the document has
+    no base-rate block."""
 
     if item is None:
         return {}
     if not readings:
         reason = {"reason": "no readings from the source this cycle"}
-        return {CLAIM_FNG_CURRENT: (INCONCLUSIVE, reason), CLAIM_FNG_RECOMPUTE: (INCONCLUSIVE, reason)}
+        return {claim: (INCONCLUSIVE, reason) for claim in (CLAIM_FNG_CURRENT, CLAIM_FNG_READING, CLAIM_FNG_RECOMPUTE)}
     ordered = sorted(readings)
     newest = ordered[-1]
     doc_ts = item.published_unix
     if doc_ts is None:
         return {
             CLAIM_FNG_CURRENT: (REFUTED, {"reason": "the document has no reading date"}),
+            CLAIM_FNG_READING: (INCONCLUSIVE, {"reason": "no reading date"}),
             CLAIM_FNG_RECOMPUTE: (INCONCLUSIVE, {"reason": "no reading date"}),
         }
     out: Dict[str, Tuple[str, Dict[str, Any]]] = {}
@@ -175,8 +179,18 @@ def fear_greed_checks(
     lines = [line.strip() for line in (item.text or "").splitlines()]
     doc_run = next((line for line in lines if line.startswith("Run: ")), None)
     if info is None:
-        out[CLAIM_FNG_RECOMPUTE] = (INCONCLUSIVE, {"reason": "no readings up to the document's"})
+        reason = {"reason": "no readings up to the document's"}
+        out[CLAIM_FNG_READING] = (INCONCLUSIVE, reason)
+        out[CLAIM_FNG_RECOMPUTE] = (INCONCLUSIVE, reason)
         return out
+    source_ts, value, label = upto[-1]
+    expected_reading = f": {value} ({label or 'unclassified'})"
+    if source_ts != doc_ts:
+        out[CLAIM_FNG_READING] = (INCONCLUSIVE, {"reason": "the source has no reading for the document's date"})
+    elif expected_reading not in (item.title or ""):
+        out[CLAIM_FNG_READING] = (REFUTED, {"document_title": (item.title or "")[:160], "source": f"{value} ({label})"})
+    else:
+        out[CLAIM_FNG_READING] = (UPHELD, {"reading": f"{value} ({label})", "date": _date_utc(doc_ts)})
     if doc_run is None:
         # Published without base rates (prices unavailable): nothing to recompute.
         out[CLAIM_FNG_RECOMPUTE] = (INCONCLUSIVE, {"reason": "the document has no base-rate block"})
@@ -192,9 +206,6 @@ def fear_greed_checks(
         mismatches["run"] = {"document": doc_run[:240], "recomputed": expected_run[:240]}
     if doc_head is not None and not doc_head.startswith(expected_head):
         mismatches["band"] = {"document": doc_head[:240], "recomputed": expected_head[:240]}
-    _ts, value, label = upto[-1]
-    if f": {value} ({label or 'unclassified'})" not in (item.title or ""):
-        mismatches["reading"] = {"document_title": (item.title or "")[:160], "recomputed": f"{value} ({label})"}
     out[CLAIM_FNG_RECOMPUTE] = (REFUTED, {"mismatches": mismatches}) if mismatches else (UPHELD, {"readings": len(upto)})
     return out
 
@@ -352,6 +363,11 @@ class FeedIntegrityChallenger:
             return {}
         return {str(feed): {int(ts) for ts in stamps if isinstance(ts, (int, float))} for feed, stamps in raw.items()
                 if isinstance(stamps, list)}
+
+    def history(self) -> Dict[str, List[int]]:
+        """Every publication time seen per feed (a copy)."""
+
+        return {feed: sorted(stamps) for feed, stamps in self._history.items()}
 
     def _remember(self, feed_id: str, stamps: Iterable[Optional[int]]) -> bool:
         known = self._history.setdefault(feed_id, set())
