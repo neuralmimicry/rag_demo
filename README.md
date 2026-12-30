@@ -189,6 +189,13 @@ Gail's trading advisor queries an index named `crypto`. Gail creates it with a o
 - `REFINER_RESEARCH_FEEDS_RETENTION_DAYS` (default 14), `REFINER_RESEARCH_FEEDS_MAX_ITEMS` (default 300), `REFINER_RESEARCH_FEEDS_KEEP_VERSIONS` (default 3)
 - `REFINER_RESEARCH_FEEDS_SOURCES` (JSON list of `{"id", "kind": "rss"|"fear_greed", "url", "publisher", "terms", "label"}` replacing the defaults; check each source's terms first)
 
+The Fear & Greed document also carries historical base rates for the latest reading's label, recomputed when a new reading appears (daily). They come from the full index history and Binance public market data (BTC and ETH spot klines, no key): forward returns at 1 h, 24 h, 7 d and 30 d with the share of up moves, hourly volatility, the worst drop within the day, and the share of hours that move more than the trading hurdle, split up and down. Each is set against all days, with Newey-West t-statistics, and the run of same-label days is placed in its history. The closing "Reading" sentence is chosen by those t-statistics. Only these aggregates reach the index, for internal advisory use. Raw klines stay in a local cache, so later runs fetch only new candles. If prices are unavailable, the reading is published without base rates and the calculation is retried an hour later. The text is ASCII and about 1,000 characters long, so it fits Gail's research window.
+- `REFINER_RESEARCH_FEEDS_BASE_RATES` (default `1`)
+- `REFINER_RESEARCH_FEEDS_BASE_RATE_SYMBOLS` (default `BTCUSDT,ETHUSDT`)
+- `REFINER_RESEARCH_FEEDS_HURDLE_PCT` (default 0.70: Gail's one-hour hurdle of 0.2 % fee and 0.05 % slippage per side plus 0.2 % edge)
+- `REFINER_RESEARCH_FEEDS_CACHE_DIR` (default `.research-feeds-cache` under the RAG root; it holds no index, so it is never taken for an owner)
+- `REFINER_RESEARCH_FEEDS_BASE_RATES_BUDGET_SECONDS` (default 150: the time the first backfill may take in one cycle; it resumes in the next cycle)
+
 ### MCP (Model Context Protocol)
 - `POST /api/mcp/servers` — register an MCP server (admin only).
 - `GET /api/mcp/servers` — list MCP servers (admin only).

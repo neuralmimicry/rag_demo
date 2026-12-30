@@ -146,8 +146,10 @@ def test_fear_greed_becomes_one_dated_sentiment_document() -> None:
     assert doc.doc_id == "fear-greed-latest"
     assert "Crypto Fear & Greed Index for 2026-12-29: 12 of 100 (Extreme Fear)." in doc.text
     assert "cryptocurrency market sentiment" in doc.text
-    assert "Previous reading (2026-12-28): 13 (Extreme Fear); change -1." in doc.text
-    assert "mean 14.0, low 12, high 16" in doc.text
+    assert (
+        "Previous reading (2026-12-28): 13, change -1; last 4 from 2026-12-26: mean 14.0, low 12, high 16, change -3."
+        in doc.text
+    )
     assert "Data from alternative.me" in doc.text
     assert doc.metadata["published_at_unix"] == NOW - 12 * 3600
 

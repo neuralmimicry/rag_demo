@@ -10,7 +10,9 @@ use, turns each item into one dated document, and publishes the result through
 the normal versioned RAG publication path:
 
 * the alternative.me Crypto Fear & Greed Index (free API; commercial use allowed;
-  "Data from alternative.me" attribution is requested and is kept in the text);
+  "Data from alternative.me" attribution is requested and is kept in the text),
+  with historical base rates for the current reading's label computed from the
+  index history and Binance public market data (see ``fng_base_rates``);
 * Federal Reserve Board press releases (public domain; cite the Board);
 * European Central Bank press releases (free use; cite the ECB);
 * CFTC press and enforcement releases (US government works);
@@ -38,11 +40,22 @@ import os
 import re
 import threading
 import time
+import unicodedata
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from refiner.ai.rag_engine import RagDocument
+from refiner.workflows.research.fng_base_rates import (
+    CACHE_DIRNAME as BASE_RATES_CACHE_DIRNAME,
+    DEFAULT_BUDGET_SECONDS as BASE_RATES_DEFAULT_BUDGET_SECONDS,
+    DEFAULT_HURDLE_PCT as BASE_RATES_DEFAULT_HURDLE_PCT,
+    DEFAULT_KLINE_BASES as BASE_RATES_DEFAULT_KLINE_BASES,
+    DEFAULT_SYMBOLS as BASE_RATES_DEFAULT_SYMBOLS,
+    BaseRatesConfig,
+    FearGreedBaseRates,
+    Reading,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -92,7 +105,9 @@ DEFAULT_FEEDS: Tuple[FeedSpec, ...] = (
     FeedSpec(
         feed_id="fear-greed",
         kind="fear_greed",
-        url="https://api.alternative.me/fng/?limit=8&format=json",
+        # The full history (about 3,300 readings, ~260 KB) feeds the base rates;
+        # the document's trend lines use the newest eight.
+        url="https://api.alternative.me/fng/?limit=0&format=json",
         publisher="alternative.me",
         terms="Free API, commercial use allowed; attribution: Data from alternative.me",
         label="Crypto Fear & Greed Index",
@@ -249,6 +264,11 @@ def _item_text(item: FeedItem) -> str:
     return "\n".join(line for line in lines if line)
 
 
+def _ascii(text: str) -> str:
+    folded = unicodedata.normalize("NFKD", text)
+    return folded.encode("ascii", "ignore").decode("ascii")
+
+
 def _looks_like_injection(*values: str) -> bool:
     return any(_INJECTION_RE.search(value or "") for value in values)
 
@@ -349,16 +369,17 @@ def parse_feed_items(feed: FeedSpec, payload: bytes) -> List[FeedItem]:
     return items
 
 
-def parse_fear_greed(feed: FeedSpec, payload: bytes) -> List[FeedItem]:
-    """Turn the alternative.me Fear & Greed response into one dated document.
+TREND_READINGS = 8
 
-    One document carries the latest reading plus the recent trend, so a query
-    gets a single, current sentiment summary rather than several near-copies.
-    """
+BaseRatesFn = Callable[[Sequence[Reading]], Optional[List[str]]]
+
+
+def parse_fear_greed_readings(payload: bytes) -> List[Reading]:
+    """Valid ``(timestamp, value, classification)`` rows, newest first."""
 
     data = json.loads(payload.decode("utf-8"))
     rows = data.get("data") if isinstance(data, dict) else None
-    readings: List[Tuple[int, int, str]] = []
+    readings: Dict[int, Reading] = {}
     for row in rows or []:
         if not isinstance(row, Mapping):
             continue
@@ -369,30 +390,51 @@ def parse_fear_greed(feed: FeedSpec, payload: bytes) -> List[FeedItem]:
             continue
         if not 0 <= value <= 100 or stamp <= 0:
             continue
-        readings.append((stamp, value, _clean_text(row.get("value_classification"), limit=40)))
+        readings[stamp] = (stamp, value, _clean_text(row.get("value_classification"), limit=40))
+    return sorted(readings.values(), reverse=True)
+
+
+def parse_fear_greed(feed: FeedSpec, payload: bytes, base_rates: Optional[BaseRatesFn] = None) -> List[FeedItem]:
+    """Turn the alternative.me Fear & Greed response into one dated document.
+
+    One document carries the latest reading, the recent trend and, when
+    ``base_rates`` can compute them, the historical base rates for the latest
+    reading's label, so a query gets a single, current sentiment summary
+    rather than several near-copies.
+    """
+
+    readings = parse_fear_greed_readings(payload)
     if not readings:
         return []
-    readings.sort(reverse=True)
     latest_ts, latest_value, latest_class = readings[0]
     latest_date = _date_utc(latest_ts)
     lines = [
         f"Crypto Fear & Greed Index for {latest_date}: {latest_value} of 100 ({latest_class or 'unclassified'}).",
-        "The index summarises cryptocurrency market sentiment on a 0 (extreme fear) to 100 (extreme greed) scale.",
+        "Gauges cryptocurrency market sentiment: 0 extreme fear, 100 extreme greed.",
     ]
-    if len(readings) > 1:
-        prev_ts, prev_value, prev_class = readings[1]
+    trend = readings[:TREND_READINGS]
+    if len(trend) > 1:
+        prev_ts, prev_value, prev_class = trend[1]
+        prev_label = f" ({prev_class or 'unclassified'})" if prev_class != latest_class else ""
+        values = [value for _, value, _ in trend]
+        oldest_ts, oldest_value, _ = trend[-1]
         lines.append(
-            f"Previous reading ({_date_utc(prev_ts)}): {prev_value} ({prev_class or 'unclassified'}); "
-            f"change {latest_value - prev_value:+d}."
+            f"Previous reading ({_date_utc(prev_ts)}): {prev_value}{prev_label}, change {latest_value - prev_value:+d}; "
+            f"last {len(trend)} from {_date_utc(oldest_ts)}: mean {sum(values) / len(values):.1f}, "
+            f"low {min(values)}, high {max(values)}, change {latest_value - oldest_value:+d}."
         )
-        values = [value for _, value, _ in readings]
-        oldest_ts, oldest_value, _ = readings[-1]
-        lines.append(
-            f"Last {len(readings)} readings ({_date_utc(oldest_ts)} to {latest_date}): "
-            f"mean {sum(values) / len(values):.1f}, low {min(values)}, high {max(values)}, "
-            f"change over the window {latest_value - oldest_value:+d}."
-        )
-    lines.append("Data from alternative.me (https://alternative.me/crypto/fear-and-greed-index/).")
+    extra: Optional[List[str]] = None
+    if base_rates is not None:
+        try:
+            extra = base_rates(readings)
+        except Exception as exc:  # pragma: no cover - FearGreedBaseRates never raises
+            logger.warning("research feeds: base rates failed: %s", exc)
+            extra = None
+    if extra:
+        lines.extend(extra)
+        lines.append("Data from alternative.me; prices: Binance public market data.")
+    else:
+        lines.append("Data from alternative.me (https://alternative.me/crypto/fear-and-greed-index/).")
     item = FeedItem(
         feed_id=feed.feed_id,
         item_id=f"{feed.feed_id}-latest",
@@ -403,14 +445,15 @@ def parse_fear_greed(feed: FeedSpec, payload: bytes) -> List[FeedItem]:
         terms=feed.terms,
         label=feed.label,
         published_unix=latest_ts,
-        text="\n".join(lines),
+        # ASCII only: Gail cuts its research window at a byte offset.
+        text=_ascii("\n".join(lines)),
     )
     return [item]
 
 
-def parse_feed(feed: FeedSpec, payload: bytes) -> List[FeedItem]:
+def parse_feed(feed: FeedSpec, payload: bytes, base_rates: Optional[BaseRatesFn] = None) -> List[FeedItem]:
     if feed.kind == "fear_greed":
-        return parse_fear_greed(feed, payload)
+        return parse_fear_greed(feed, payload, base_rates)
     if feed.kind == "rss":
         return parse_feed_items(feed, payload)
     raise ValueError(f"unknown feed kind {feed.kind!r}")
@@ -640,6 +683,7 @@ class FeedsConfig:
     max_items: int = DEFAULT_MAX_ITEMS
     keep_versions: int = DEFAULT_KEEP_VERSIONS
     feeds: Tuple[FeedSpec, ...] = DEFAULT_FEEDS
+    base_rates: BaseRatesConfig = field(default_factory=BaseRatesConfig)
 
     @classmethod
     def from_env(cls, env: Optional[Mapping[str, str]] = None) -> "FeedsConfig":
@@ -660,7 +704,44 @@ class FeedsConfig:
             max_items=_env_int(env, "REFINER_RESEARCH_FEEDS_MAX_ITEMS", DEFAULT_MAX_ITEMS, minimum=10),
             keep_versions=_env_int(env, "REFINER_RESEARCH_FEEDS_KEEP_VERSIONS", DEFAULT_KEEP_VERSIONS, minimum=1),
             feeds=feeds_from_env(env),
+            base_rates=base_rates_from_env(env),
         )
+
+
+def _env_float(env: Mapping[str, str], key: str, default: float, *, minimum: float, maximum: float) -> float:
+    try:
+        value = float(str(env.get(key, default)).strip())
+    except (TypeError, ValueError):
+        value = default
+    if value != value:
+        value = default
+    return min(maximum, max(minimum, value))
+
+
+def base_rates_from_env(env: Mapping[str, str]) -> BaseRatesConfig:
+    symbols = tuple(
+        dict.fromkeys(
+            re.sub(r"[^A-Z0-9]+", "", part.upper())
+            for part in str(env.get("REFINER_RESEARCH_FEEDS_BASE_RATE_SYMBOLS", "")).split(",")
+            if re.sub(r"[^A-Z0-9]+", "", part.upper())
+        )
+    )
+    return BaseRatesConfig(
+        enabled=_env_flag(env, "REFINER_RESEARCH_FEEDS_BASE_RATES", True),
+        cache_dir=str(env.get("REFINER_RESEARCH_FEEDS_CACHE_DIR", "") or "").strip(),
+        symbols=symbols or BASE_RATES_DEFAULT_SYMBOLS,
+        kline_bases=BASE_RATES_DEFAULT_KLINE_BASES,
+        hurdle_pct=_env_float(
+            env, "REFINER_RESEARCH_FEEDS_HURDLE_PCT", BASE_RATES_DEFAULT_HURDLE_PCT, minimum=0.01, maximum=20.0
+        ),
+        budget_seconds=_env_float(
+            env,
+            "REFINER_RESEARCH_FEEDS_BASE_RATES_BUDGET_SECONDS",
+            BASE_RATES_DEFAULT_BUDGET_SECONDS,
+            minimum=5.0,
+            maximum=1800.0,
+        ),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -714,6 +795,20 @@ class ResearchFeedRefresher:
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
         self._lock = threading.Lock()
+        self.base_rates: Optional[FearGreedBaseRates] = None
+        if config.base_rates.enabled and any(feed.kind == "fear_greed" for feed in config.feeds):
+            base_config = config.base_rates
+            if not base_config.cache_dir:
+                # A dot-directory holds no <index>.json, so discover_owners never
+                # takes it for an owner.
+                base_config = replace(base_config, cache_dir=os.path.join(rag_root, BASE_RATES_CACHE_DIRNAME))
+            # Late-bound, so a replaced fetch or clock (tests) applies here too.
+            self.base_rates = FearGreedBaseRates(
+                base_config,
+                fetch=lambda url: self._fetch(url),
+                clock=lambda: self._clock(),
+                sleep=lambda seconds: self._stop.wait(seconds),
+            )
 
     # -- one cycle ---------------------------------------------------------
 
@@ -744,7 +839,8 @@ class ResearchFeedRefresher:
         failed: Dict[str, str] = {}
         for feed in self.config.feeds:
             try:
-                fresh[feed.feed_id] = parse_feed(feed, self._fetch(feed.url))
+                base_rates = self.base_rates.block if self.base_rates is not None else None
+                fresh[feed.feed_id] = parse_feed(feed, self._fetch(feed.url), base_rates)
             except Exception as exc:
                 failed[feed.feed_id] = f"{type(exc).__name__}: {str(exc)[:160]}"
         return fresh, failed
