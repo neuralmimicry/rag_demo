@@ -114,7 +114,9 @@ def test_rss_parser_reads_cdata_bom_and_dates_and_drops_instruction_like_items()
     assert first.summary == "The Board kept the policy rate unchanged & set out its market operations."
     assert first.published_unix == 1798484400
     doc = first.document()
-    assert doc.source == first.url
+    # The label is the publisher's host; the full link stays in the metadata and the text.
+    assert doc.source == "example.org"
+    assert doc.metadata["url"] == first.url and first.url in doc.text
     assert doc.metadata["published_at"] == "2026-12-28T19:00:00Z"
     assert doc.metadata["managed_by"] == mf.MANAGED_BY
     assert "Example Central Bank press release, published 2026-12-28." in doc.text
@@ -379,6 +381,9 @@ def test_gail_research_query_returns_cited_matches_after_refresh(monkeypatch, tm
     assert top["source"] == "https://alternative.me/crypto/fear-and-greed-index/"
     assert top["citation"] == top["source"]
     assert top["score"] >= 0.3
+    assert top["metadata"]["evidence_pinned"] is True
+    assert top["metadata"]["updated_at_unix"] >= max(m["metadata"].get("published_at_unix", 0) for m in matches)
+    assert after["context"].startswith(f"[{top['source']}]\nCrypto Fear & Greed Index for ")
     assert top["metadata"]["published_at"].startswith("2026-12-29")
     assert "12 of 100 (Extreme Fear)" in top["text"]
     assert "[https://alternative.me/crypto/fear-and-greed-index/]" in after["context"]

@@ -61,6 +61,7 @@ from assistant_pipeline.retrieval import (
     retrieval_rerank_scope_fragment,
     retrieve_matches,
 )
+from assistant_pipeline.retrieval.pinned import pin_matches
 from assistant_pipeline.security import (
     apply_input_guard,
     apply_output_guard,
@@ -1789,7 +1790,7 @@ def rag_query(deps: AssistantPipelineDependencies, *, user: Optional[str], paylo
             min_score=min_score,
             rewritten=rewrite.rewritten,
         )
-        matches = list(retrieval_loop.get("matches") or [])
+        matches = pin_matches(index, retrieval_loop.get("matches") or [], top_k=top_k)
         context = deps.render_rag_context(matches)
         serialized_matches = [deps.serialize_rag_match(match) for match in matches]
         response_payload = _apply_citation_binding(

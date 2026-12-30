@@ -250,9 +250,9 @@ def test_document_stays_ascii_short_and_one_chunk(tmp_path) -> None:
     text = items[0].document().text
 
     assert text.isascii()
-    # It shares Gail's 1,800-character research window with the header and
-    # other matches.
-    assert len(text) <= 1050, len(text)
+    # Its reserved part of Gail's 1,800-byte research window; see
+    # tests/test_research_evidence_window.py.
+    assert len(text.encode("utf-8")) <= mf.FEAR_GREED_MAX_BYTES, len(text)
     assert "; last 8 from " in text and "Run: day 40" in text
     assert text.endswith("Data from alternative.me; prices: Binance public market data.")
     index = RagIndex.build(name="crypto", documents=[items[0].document()])
