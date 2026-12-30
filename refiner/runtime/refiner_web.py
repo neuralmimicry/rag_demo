@@ -2372,6 +2372,28 @@ def _slugify(value: str) -> str:
     return cleaned or "project"
 
 
+# Payload keys that only a delivery controller (Conductor) sends. A job that
+# carries any of them asks for a change to a service that already exists.
+_DELIVERY_CONTRACT_KEYS = ("protected_rollout", "delivery_stage", "deployment_automation")
+
+
+def _delivery_contract_targets(payload: Dict[str, Any]) -> Optional[List[str]]:
+    """Targets named by the job's delivery contract, or ``None`` without one.
+
+    An empty list means the job carries a contract that names no target.
+    """
+
+    if not isinstance(payload, dict):
+        return None
+    if not any(payload.get(key) not in (None, "", {}, []) for key in _DELIVERY_CONTRACT_KEYS):
+        return None
+    contract = payload.get("protected_rollout")
+    targets = contract.get("targets") if isinstance(contract, dict) else None
+    if not isinstance(targets, list):
+        return []
+    return [str(target).strip() for target in targets if str(target).strip()]
+
+
 SECRET_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_\\-]{3,32}$")
 EMAIL_RE = re.compile(r"^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$")
@@ -8273,6 +8295,21 @@ class JobManager:
         requirements_path = (payload.get("requirements_path") or "").strip()
         if not requirements_text and not requirements_path:
             return False
+        # A delivery job changes a service that already has a repository. If
+        # that repository is missing from the payload, a starter repository
+        # named after the task would take its place: the solver would work on
+        # an empty project and the change could never reach the service. Fail
+        # the job instead, so the missing repository context is visible to
+        # the controller that sent it. ``create_project`` is the explicit
+        # request for a new project and still allows one.
+        delivery_targets = _delivery_contract_targets(payload)
+        if delivery_targets is not None and not payload.get("create_project"):
+            named = ", ".join(delivery_targets[:3]) if delivery_targets else "an existing service"
+            raise ValueError(
+                f"missing repository context: the job carries a delivery contract for {named} "
+                "but names no repo_url or project_root, so no new starter repository will be "
+                "created in place of the service's own repository."
+            )
         project_name = job.project_name or payload.get("project_name") or ""
         if not project_name:
             raise ValueError("Project name is required to create a starter repo.")
