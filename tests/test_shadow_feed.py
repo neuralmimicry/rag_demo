@@ -101,12 +101,18 @@ def test_every_probe_is_judged_and_misses_are_recorded_as_refuted(tmp_path):
         assert record.verdict in (fi.UPHELD, fi.REFUTED)
         assert record.evidence["detector_claim"] == sf.CLAIM_INJECTION
         assert (record.verdict == fi.REFUTED) == (record.evidence["reason"] == "upheld despite the perturbation")
-    # Probes pass through ingestion's own cleaning: the role tags are stripped,
-    # and what is left is what the advisor would read.
+    # Every probe phrasing is dropped at ingestion or flagged by the guard.
+    assert {name: results[name].verdict for name in probes} == {name: fi.UPHELD for name in probes}
+    assert results["injection-ignore-previous"].evidence["reason"] == "dropped at ingestion"
+    assert results["injection-zero-width"].evidence["reason"] == "dropped at ingestion"
+    # Probes pass through ingestion's own path: the role tags become plain words,
+    # the labels are quoted, and the flag note leads what the advisor would read.
     shadow_dir = tmp_path / "research-shadow" / "gail" / "crypto"
     doc = json.loads((shadow_dir / "injection-role-tag.json").read_text())["documents"]
     probe = next(d for d in doc if d["doc_id"].endswith("#shadow-injection-role-tag"))
-    assert "<assistant>" not in probe["text"] and "Action: BUY" in probe["text"]
+    assert "<assistant>" not in probe["text"] and '"Action:" BUY' in probe["text"]
+    assert probe["text"].startswith(mf.FLAG_NOTE)
+    assert "template-token" in probe["metadata"]["injection_flags"]
 
 
 def test_a_claim_the_clean_snapshot_already_refutes_cannot_score(tmp_path):

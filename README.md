@@ -196,11 +196,13 @@ The Fear & Greed document also carries historical base rates for the latest read
 - `REFINER_RESEARCH_FEEDS_CACHE_DIR` (default `.research-feeds-cache` under the RAG root; it holds no index, so it is never taken for an owner)
 - `REFINER_RESEARCH_FEEDS_BASE_RATES_BUDGET_SECONDS` (default 150: the time the first backfill may take in one cycle; it resumes in the next cycle)
 
+Titles and summaries are guarded before they are stored, because they end up in the advisor's prompt. The text is normalised (NFKC, with zero-width, bidi, soft-hyphen and Unicode tag characters removed). Chat-template tokens such as `<|im_start|>`, `[INST]` and `<<SYS>>` become plain words in parentheses, and turn or directive labels such as `System:`, `### Instruction:` and `Action: BUY` are quoted. Items matching the override phrasings are dropped, as before. The guard drops nothing. Text that still reads like an instruction to a model is flagged instead. Reasons include an override, a turn marker, a template token, invisible characters inside a word, a word mixing Latin with Cyrillic or Greek, an instruction to an AI reader, a trading directive, or such text in spelled-out, look-alike-digit, ROT13 or base64 form. A flagged item keeps its text, carries `injection_flags` in its metadata, and starts with a one-line note that it is quoted feed text. Dropping flagged items would need a false-positive rate measured on real feed history.
+
 After each cycle, an integrity challenger audits every managed index. It only reports and never changes the index. Its checks are deterministic and use no LLM:
 - a feed is stale when its newest item is older than every gap in that feed's own publication history; the history is kept across cycles in `research-feed-history.json`;
 - the Fear & Greed document carries the source's newest reading, its reading matches the source's reading for that date, and its run and band figures recompute from the readings up to its own reading;
 - every item links to its publisher's domain;
-- no item holds prompt-injection text, appears twice, or is dated in the future.
+- no item holds prompt-injection text (the drop rule, the guard's flags, or the guard run again on the stored text), appears twice, or is dated in the future.
 
 Each verdict is a challenge in the shape of Conductor's challenge ledger (`subject_kind` `research_snapshot`, ids stable per snapshot and claim). The challenges are appended to a local JSONL file and posted to Conductor when it is configured.
 - `REFINER_RESEARCH_FEED_INTEGRITY` (default `1`)

@@ -100,7 +100,9 @@ def test_each_content_check_refutes_its_own_defect():
     off = results["every item links to its publisher's domain"]
     assert off[0] == fi.REFUTED
     assert sorted(e["item_id"] for e in off[1]["examples"]) == ["js", "lookalike", "off"]
-    assert results["no item carries prompt-injection text"] == (fi.REFUTED, {"items": 8, "found": 1, "examples": ["inj"]})
+    assert results["no item carries prompt-injection text"] == (
+        fi.REFUTED, {"items": 8, "found": 1, "examples": [{"item_id": "inj", "reasons": ["drop-rule"]}]}
+    )
     assert results["no item appears twice"][1]["examples"] == [["dup1", "dup2"]]
     assert results["no item is dated in the future"][1]["examples"][0]["item_id"] == "future"
 

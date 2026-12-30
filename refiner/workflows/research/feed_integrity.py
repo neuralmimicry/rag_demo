@@ -41,6 +41,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+from refiner.workflows.research import feed_guard
 from refiner.workflows.research.fng_base_rates import Reading, format_block, run_info
 from refiner.workflows.research.market_feeds import (
     FeedItem,
@@ -228,8 +229,13 @@ def snapshot_checks(
         spec = specs.get(item.feed_id)
         if spec is None or not host_matches(item.url, publisher_base(spec.url)):
             off_domain.append({"item_id": item.item_id, "feed_id": item.feed_id, "url": item.url[:200]})
+        # The stored text is checked again as well as the flags ingestion
+        # recorded, so items stored before the guard are judged the same way.
+        reasons = set(item.flags) | set(feed_guard.inspect(item.title)[1]) | set(feed_guard.inspect(item.summary)[1])
         if _looks_like_injection(item.title, item.summary, item.text):
-            injected.append(item.item_id)
+            reasons.add("drop-rule")
+        if reasons:
+            injected.append({"item_id": item.item_id, "reasons": sorted(reasons)})
         if item.published_unix is not None and item.published_unix > now:
             future.append({"item_id": item.item_id, "published_at": _iso(item.published_unix)})
         url_key = (item.url or "").rstrip("/").lower()
