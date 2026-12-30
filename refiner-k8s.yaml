@@ -25,6 +25,15 @@ spec:
       # Refiner never calls the Kubernetes API, and project commands run with
       # the server's uid, so a mounted token would only be something to steal.
       automountServiceAccountToken: false
+      # Refiner runs users' project commands, so it never runs on a
+      # control-plane node. Otherwise the scheduler places it (no node pins).
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: node-role.kubernetes.io/control-plane
+                    operator: DoesNotExist
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
