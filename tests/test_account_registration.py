@@ -93,6 +93,33 @@ def test_registration_needs_a_whole_address(accounts):
     assert accounts.users.get_email("bob") == "bob+refiner@mail.example.test"
 
 
+@pytest.mark.parametrize("name", ["bob\\smith", "bob smith", "bob.smith", "bo", "b" * 33, "bob\nsmith"])
+def test_new_names_use_letters_numbers_underscore_and_dash(accounts, monkeypatch, name):
+    pages = []
+    monkeypatch.setattr(refiner_web, "render_template", lambda _name, **values: pages.append(values["error"]) or "page")
+    client = refiner_web.app.test_client()
+    assert _post("/api/setup", name, PASSWORDS[0]) == (400, "invalid_username")
+    client.post("/setup", data=_body(name, PASSWORDS[0]))
+    assert accounts.names() == []
+    assert _post("/api/setup", "alice_B-1", PASSWORDS[0]) == (201, None)
+    assert _post("/api/register", name, PASSWORDS[0]) == (400, "invalid_username")
+    client.post("/register", data=_body(name, PASSWORDS[0]))
+    assert accounts.names() == ["alice_B-1"]
+    assert pages == ["Username must be 3-32 chars (letters, numbers, underscore, dash)."] * 2
+
+
+def test_pattern_for_names_refuses_a_final_newline():
+    assert refiner_web.USERNAME_RE.match("bob")
+    assert not refiner_web.USERNAME_RE.match("bob\n")
+
+
+def test_older_account_with_another_name_still_signs_in(accounts):
+    accounts.users.create_user("bob\\smith", PASSWORDS[0])
+    status, _error = _post("/api/login", "bob\\smith", PASSWORDS[0])
+    assert status == 200
+    assert _post("/api/login", "bob\\smith", PASSWORDS[1])[0] == 401
+
+
 def test_two_registrations_at_the_same_moment(accounts, monkeypatch):
     assert _post("/api/setup", "alice", PASSWORDS[0]) == (201, None)
     for name in ("bob", "carol", "dave"):
