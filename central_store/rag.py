@@ -113,6 +113,17 @@ def _document_hash(doc: Any) -> str:
     return hasher.hexdigest()
 
 
+def _executemany(conn: Any, query: str, params_seq: Any) -> None:
+    """Run one statement for many parameter rows.
+
+    psycopg 3 connections have ``execute`` but not ``executemany``; that lives
+    on the cursor.
+    """
+
+    with conn.cursor() as cursor:
+        cursor.executemany(query, params_seq)
+
+
 class PostgresRagMetadataStore:
     """Metadata registry for file-backed per-owner RAG indexes."""
 
@@ -422,7 +433,8 @@ class PostgresRagMetadataStore:
                 conn.execute("DELETE FROM nm_rag_documents WHERE version_id = %s", (version_id,))
                 conn.execute("DELETE FROM nm_rag_chunks WHERE version_id = %s", (version_id,))
                 if document_rows:
-                    conn.executemany(
+                    _executemany(
+                        conn,
                         """
                         INSERT INTO nm_rag_documents (
                             version_id,
@@ -438,7 +450,8 @@ class PostgresRagMetadataStore:
                         document_rows,
                     )
                 if chunk_rows:
-                    conn.executemany(
+                    _executemany(
+                        conn,
                         """
                         INSERT INTO nm_rag_chunks (
                             version_id,
@@ -569,7 +582,8 @@ class PostgresRagMetadataStore:
                 ).fetchall()
                 version_ids = [str(row.get("version_id") or "").strip() for row in version_rows if row]
                 if version_ids:
-                    conn.executemany(
+                    _executemany(
+                        conn,
                         "DELETE FROM nm_rag_collection_versions WHERE version_id = %s",
                         [(version_id,) for version_id in version_ids if version_id],
                     )

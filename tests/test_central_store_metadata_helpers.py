@@ -52,8 +52,23 @@ class _FakeConnection:
             return self.responses.pop(0)
         return _FakeResult()
 
+    # Like psycopg 3: executemany is a cursor method, not a connection one.
+    def cursor(self):
+        return _FakeCursor(self)
+
+
+class _FakeCursor:
+    def __init__(self, connection):
+        self._connection = connection
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
     def executemany(self, query, params_seq):
-        self.executemany_calls.append((" ".join(str(query).split()), list(params_seq)))
+        self._connection.executemany_calls.append((" ".join(str(query).split()), list(params_seq)))
 
 
 class _FakePool:
