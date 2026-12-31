@@ -2452,8 +2452,8 @@ def _delivery_contract_targets(payload: Dict[str, Any]) -> Optional[List[str]]:
 
 
 SECRET_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
-USERNAME_RE = re.compile(r"^[A-Za-z0-9_\\-]{3,32}$")
-EMAIL_RE = re.compile(r"^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$")
+USERNAME_RE = re.compile(r"^[A-Za-z0-9_-]{3,32}\Z")
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+\Z")  # \Z, not $: no final newline
 
 GUARDRAIL_PATTERNS = {
     "violence": [
@@ -13437,7 +13437,7 @@ def _job_notification_body(job: "Job") -> str:
     ]
     if job.exit_code is not None:
         lines.append(f"- Exit Code: {job.exit_code}")
-    return "\\n".join(lines)
+    return "\n".join(lines)
 
 
 def _notify_portal_usage(job: "Job") -> None:

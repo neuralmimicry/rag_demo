@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 import threading
 
 import flask
@@ -25,8 +24,6 @@ def accounts(request, monkeypatch, tmp_path):
         monkeypatch.setattr(refiner_web, "AUTH_MODE", "local")
         monkeypatch.setattr(refiner_web, "SELF_REGISTRATION_ENABLED", True)
         monkeypatch.setattr(refiner_web, "_customers_enabled", lambda: False)
-        # These tests are about names, not about the form of the address.
-        monkeypatch.setattr(refiner_web, "EMAIL_RE", re.compile(r"[^@\s]+@[^@\s]+"))
         for name in ("_require_login", "_check_origin", "_enforce_https", "_current_user"):
             monkeypatch.setattr(refiner_web, name, lambda: None)
         for name in ("_touch_user_activity", "_record_identity_event", "_record_login_event", "_audit_event"):
@@ -82,6 +79,45 @@ def test_second_registration_for_a_name_is_refused(accounts):
     assert accounts.get("bob") == before
     assert accounts.users.verify("bob", PASSWORDS[0]) is True
     assert accounts.users.verify("bob", PASSWORDS[1]) is False
+
+
+def test_registration_needs_a_whole_address(accounts):
+    assert _post("/api/setup", "alice", PASSWORDS[0]) == (201, None)
+    client = refiner_web.app.test_client()
+    for address in ("bob", "bob@example", "bob@home@example.test", "bob smith@example.test"):
+        response = client.post("/api/register", json={**_body("bob", PASSWORDS[0]), "email": address})
+        assert (response.status_code, response.get_json()["error"]) == (400, "invalid_email")
+    assert accounts.names() == ["alice"]
+    response = client.post("/api/register", json={**_body("bob", PASSWORDS[0]), "email": "bob+refiner@mail.example.test"})
+    assert response.status_code == 201
+    assert accounts.users.get_email("bob") == "bob+refiner@mail.example.test"
+
+
+@pytest.mark.parametrize("name", ["bob\\smith", "bob smith", "bob.smith", "bo", "b" * 33, "bob\nsmith"])
+def test_new_names_use_letters_numbers_underscore_and_dash(accounts, monkeypatch, name):
+    pages = []
+    monkeypatch.setattr(refiner_web, "render_template", lambda _name, **values: pages.append(values["error"]) or "page")
+    client = refiner_web.app.test_client()
+    assert _post("/api/setup", name, PASSWORDS[0]) == (400, "invalid_username")
+    client.post("/setup", data=_body(name, PASSWORDS[0]))
+    assert accounts.names() == []
+    assert _post("/api/setup", "alice_B-1", PASSWORDS[0]) == (201, None)
+    assert _post("/api/register", name, PASSWORDS[0]) == (400, "invalid_username")
+    client.post("/register", data=_body(name, PASSWORDS[0]))
+    assert accounts.names() == ["alice_B-1"]
+    assert pages == ["Username must be 3-32 chars (letters, numbers, underscore, dash)."] * 2
+
+
+def test_pattern_for_names_refuses_a_final_newline():
+    assert refiner_web.USERNAME_RE.match("bob")
+    assert not refiner_web.USERNAME_RE.match("bob\n")
+
+
+def test_older_account_with_another_name_still_signs_in(accounts):
+    accounts.users.create_user("bob\\smith", PASSWORDS[0])
+    status, _error = _post("/api/login", "bob\\smith", PASSWORDS[0])
+    assert status == 200
+    assert _post("/api/login", "bob\\smith", PASSWORDS[1])[0] == 401
 
 
 def test_two_registrations_at_the_same_moment(accounts, monkeypatch):
