@@ -42,6 +42,7 @@ from refiner.file_converter import FileConverter
 from refiner.language_detector import detect_languages
 from refiner.llm_providers import get_provider, LLMQuotaError, LLMError, request_category
 from refiner.repo_context import RepoIndex
+from refiner.runtime.git_safety import in_git_folder
 from refiner.solver_command_policy import evaluate_command_policy, set_confinement_roots
 from refiner.solver_command_trust import CommandTrustStore
 from refiner.solver_context import (
@@ -11032,6 +11033,9 @@ def _apply_step(
         if not abs_path:
             actions_log.append(f"Skipped unsafe path: {rel_path}")
             return
+        if in_git_folder(abs_path):
+            actions_log.append(f"Skipped create_dir in git's own folder: {rel_path}")
+            return
         if _is_third_party_path(abs_path):
             actions_log.append(f"Skipped create_dir under virtualenv/third-party path: {rel_path}")
             logger.info(f"Skipped create_dir (third-party path): {rel_path}")
@@ -11071,6 +11075,9 @@ def _apply_step(
         abs_path = _safe_path(project_root, target_path, extra_roots=allowed_roots)
         if not abs_path:
             actions_log.append(f"Skipped unsafe path: {rel_path}")
+            return
+        if in_git_folder(abs_path):
+            actions_log.append(f"Skipped file step in git's own folder: {rel_path}")
             return
         if _is_third_party_path(abs_path):
             actions_log.append(f"Skipped file step under virtualenv/third-party path: {rel_path}")

@@ -121,6 +121,16 @@ class GitWorkspaceError(ValueError):
     """The repository's metadata is not safe to operate on."""
 
 
+def in_git_folder(path: str) -> bool:
+    """Whether ``path`` names git's own folder or something in it.
+
+    Any spelling of ``.git`` counts, in the path as given and in the place it
+    leads to through links.  Only git writes there.
+    """
+    named = f"{path}/{os.path.realpath(path)}".replace("\\", "/")
+    return any(part.lower() == ".git" for part in named.split("/"))
+
+
 def _url_has_credentials(value: str) -> bool:
     try:
         parts = urlsplit(value if "://" in value else f"http://{value}")

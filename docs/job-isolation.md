@@ -358,6 +358,13 @@ Server-side git also gets:
   example on a developer machine), the job log says that the credential was
   readable by same-user processes while git ran.
 
+### Git's own folder
+
+The file editor and the solver's file steps leave `.git` alone, for every
+account: they refuse a path that names it, in any spelling, or that leads into
+it through a link. The same goes for a job's `requirements_relpath` and
+`repo_subdir`.
+
 ### Execution settings are server-owned
 
 An ordinary user's submission loses these keys: `solver_command_policy_mode`,

@@ -41,6 +41,8 @@ import shlex
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, MutableMapping, Optional, Sequence, Tuple, Union
 
+from refiner.runtime.git_safety import in_git_folder
+
 TRUST_USER = "user"
 TRUST_ADMIN = "admin"
 TRUST_SERVICE = "service"
@@ -498,9 +500,11 @@ class JobRuntimeRoots:
 
 
 def require_within(path: str, root: str, field_name: str) -> str:
-    """Resolve ``path`` and require it to stay inside ``root``."""
+    """Resolve ``path`` and require it to stay inside ``root`` and out of git's own folder."""
     if not is_within(path, root):
         raise JobPolicyError(field_name, "path resolves outside the job workspace")
+    if in_git_folder(path):
+        raise JobPolicyError(field_name, "path is in git's own folder")
     return os.path.realpath(path)
 
 

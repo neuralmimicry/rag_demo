@@ -98,6 +98,7 @@ from refiner.runtime.git_safety import (
     GitWorkspaceError,
     auth_config,
     git_isolation,
+    in_git_folder,
     pinned_remote_url,
     safe_git_env,
     sanitize_repo_config,
@@ -1248,7 +1249,9 @@ def _editor_root_candidates(job: "Job") -> List[Dict[str, Any]]:
 
 
 def _editor_assert_writable(root_entry: Dict[str, Any], rel: str) -> None:
-    """Refuse editor writes to a root's protected server files."""
+    """Refuse editor writes to git's own folder and a root's protected server files."""
+    if in_git_folder(os.path.join(root_entry.get("path") or "", rel)):
+        raise ValueError("The editor leaves git's own folder alone.")
     protected = set(root_entry.get("protected_names") or [])
     if not protected or not rel:
         return
