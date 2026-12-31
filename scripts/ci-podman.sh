@@ -6,8 +6,8 @@ if [[ "${1:-}" == --prepare ]]; then
   # Podman rejects runroots longer than 50 characters. RUNNER_TEMP on the
   # estate already exceeds that limit; mktemp also keeps parallel jobs isolated.
   task_root="$(mktemp -d /var/tmp/cp.XXXXXXXXXXXX)"
-  mkdir -p "${task_root}/runtime" "${task_root}/runroot" "${task_root}/storage"
-  chmod 700 "${task_root}" "${task_root}/runtime" "${task_root}/runroot" "${task_root}/storage"
+  mkdir -p "${task_root}/runtime" "${task_root}/runroot" "${task_root}/storage" "${task_root}/networks"
+  chmod 700 "${task_root}" "${task_root}/runtime" "${task_root}/runroot" "${task_root}/storage" "${task_root}/networks"
   cat >"${task_root}/storage.conf" <<EOF
 [storage]
 driver = "overlay"
@@ -16,13 +16,21 @@ graphroot = "${task_root}/storage"
 [storage.options.overlay]
 mount_program = "/usr/bin/fuse-overlayfs"
 EOF
+  # Network definitions do not follow --root. Rootless Podman keeps them in one
+  # folder under ~/.config for all jobs of the runner user, and the "system
+  # reset" of one job deletes the networks of a job that is still running.
+  cat >"${task_root}/containers.conf" <<EOF
+[network]
+network_config_dir = "${task_root}/networks"
+EOF
   test -x /usr/bin/fuse-overlayfs
   export XDG_RUNTIME_DIR="${task_root}/runtime"
   export CONTAINERS_STORAGE_CONF="${task_root}/storage.conf"
   export REGISTRY_AUTH_FILE="${task_root}/auth.json"
+  export CONTAINERS_CONF_OVERRIDE="${task_root}/containers.conf"
   export CONDUCTOR_PODMAN_ROOT="${task_root}"
-  printf 'XDG_RUNTIME_DIR=%s\nCONTAINERS_STORAGE_CONF=%s\nREGISTRY_AUTH_FILE=%s\nCONDUCTOR_PODMAN_ROOT=%s\n' \
-    "$XDG_RUNTIME_DIR" "$CONTAINERS_STORAGE_CONF" "$REGISTRY_AUTH_FILE" "$CONDUCTOR_PODMAN_ROOT" >>"$GITHUB_ENV"
+  printf 'XDG_RUNTIME_DIR=%s\nCONTAINERS_STORAGE_CONF=%s\nREGISTRY_AUTH_FILE=%s\nCONTAINERS_CONF_OVERRIDE=%s\nCONDUCTOR_PODMAN_ROOT=%s\n' \
+    "$XDG_RUNTIME_DIR" "$CONTAINERS_STORAGE_CONF" "$REGISTRY_AUTH_FILE" "$CONTAINERS_CONF_OVERRIDE" "$CONDUCTOR_PODMAN_ROOT" >>"$GITHUB_ENV"
   printf 'CONTAINER_RUNTIME=%s\nCONTAINER_RUNTIME_ARGS=\n' "$(realpath "$0")" >>"$GITHUB_ENV"
   "$0" info --format '{{.Store.RunRoot}}'
   exit
@@ -30,6 +38,7 @@ fi
 : "${CONTAINERS_STORAGE_CONF:?Run --prepare before using Podman}"
 : "${XDG_RUNTIME_DIR:?}"
 : "${CONDUCTOR_PODMAN_ROOT:?}"
+export CONTAINERS_CONF_OVERRIDE="${CONDUCTOR_PODMAN_ROOT}/containers.conf"
 if [[ "${1:-}" == --cleanup ]]; then
   [[ "$CONDUCTOR_PODMAN_ROOT" =~ ^/var/tmp/cp\.[[:alnum:]]{12}$ ]]
   [[ -d "$CONDUCTOR_PODMAN_ROOT" && ! -L "$CONDUCTOR_PODMAN_ROOT" ]]
