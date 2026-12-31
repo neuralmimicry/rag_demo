@@ -349,6 +349,8 @@ An ordinary user's submission loses these keys: `solver_command_policy_mode`,
 them on unprivileged jobs too, including resumed jobs and profile defaults.
 Such jobs run under the operator's `REFINER_USER_SOLVER_COMMAND_POLICY_MODE`
 (default `strict`). Admin and service jobs keep their choices.
+A runner flag for one of these settings in `extra_args` (for example
+`--project-run`) is refused with a message that names the flag.
 
 ## Settings
 

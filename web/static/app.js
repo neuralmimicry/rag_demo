@@ -6537,7 +6537,12 @@ async function submitJob(event) {
       if (res.status === 402 && errData.error === 'insufficient_tokens') {
         showJobStatus(`Insufficient tokens: need ${errData.estimate}, available ${errData.available}.`, true);
       } else {
-        showJobStatus(`Submission failed (status ${res.status}).`, true);
+        showJobStatus(
+          errData.details
+            ? `Submission failed: ${errData.details}`
+            : `Submission failed (status ${res.status}).`,
+          true,
+        );
       }
       return;
     }

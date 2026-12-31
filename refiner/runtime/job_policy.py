@@ -85,7 +85,8 @@ _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _MAX_EXTRA_ARGS_CHARS = 1000
 
 # Runner flags an ordinary user may pass through ``extra_args``.  None of them
-# takes a path, a URL or a credential.  ``None`` marks a boolean flag; a type
+# takes a path, a URL or a credential, and none stands for one of the
+# :data:`EXECUTION_PAYLOAD_KEYS`.  ``None`` marks a boolean flag; a type
 # or a tuple of choices marks a flag that takes exactly one value.  Exact
 # matches only: argparse would otherwise accept abbreviations such as
 # ``--log`` for ``--log-file``.
@@ -110,7 +111,6 @@ USER_EXTRA_ARG_FLAGS: Mapping[str, Any] = {
     "--action-plan": None,
     "--use-rovo": None,
     "--requirements-only": None,
-    "--project-run": None,
     "--verbose": None,
     "-v": None,
     "--disable-jira": None,
