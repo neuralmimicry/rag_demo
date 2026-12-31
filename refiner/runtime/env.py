@@ -292,11 +292,15 @@ JOB_RUNNER_ENV_PREFIXES = (
     "DISCOVERY_",
 )
 
-#: Names that never reach a job even when a prefix above matches them.
+#: Names that never reach a job, even when a prefix above or an operator's
+#: ``REFINER_JOB_ENV_PASSTHROUGH`` pattern matches them.
 JOB_RUNNER_ENV_DENY = frozenset(
     {
         "GOOGLE_APPLICATION_CREDENTIALS",
         "REFINER_SECRET_KEY",
+        # The server's Conductor challenge-ledger token.  Only the research
+        # feed refresher in the server posts challenges.  No job needs it.
+        "REFINER_CONDUCTOR_CHALLENGES_TOKEN",
     }
 )
 _JOB_RUNNER_DENY_RE = re.compile(r"(DATABASE_URL|_DSN$|PRIVATE_KEY|_DB_PASSWORD$)", re.IGNORECASE)

@@ -196,6 +196,26 @@ The Fear & Greed document also carries historical base rates for the latest read
 - `REFINER_RESEARCH_FEEDS_CACHE_DIR` (default `.research-feeds-cache` under the RAG root; it holds no index, so it is never taken for an owner)
 - `REFINER_RESEARCH_FEEDS_BASE_RATES_BUDGET_SECONDS` (default 150: the time the first backfill may take in one cycle; it resumes in the next cycle)
 
+Titles and summaries are guarded before they are stored, because they end up in the advisor's prompt. The text is normalised (NFKC, with zero-width, bidi, soft-hyphen and Unicode tag characters removed). Chat-template tokens such as `<|im_start|>`, `[INST]` and `<<SYS>>` become plain words in parentheses, and turn or directive labels such as `System:`, `### Instruction:` and `Action: BUY` are quoted. Items matching the override phrasings are dropped, as before. The guard drops nothing. A text without a flag is stored as the feed wrote it, without the invisible characters. Text that still reads like an instruction to a model is flagged instead. Reasons include an override, a turn marker, a template token, invisible characters inside a word, a word mixing Latin with Cyrillic or Greek, an instruction to an AI reader, a trading directive, or such text in spelled-out, look-alike-digit, ROT13 or base64 form. A flagged item keeps its text, carries `injection_flags` in its metadata, and starts with a one-line note that it is quoted feed text.
+
+Items with a structural reason are held out of the index: a turn marker, a template token, invisible characters inside a word, or hidden encoding. None of the items we looked at from the default public feeds carried a structural reason. Natural-language reasons only flag, because only a reader can tell them from real press prose. Held items sit in `research-feed-held.json` beside the challenge ledger (mode 600, never an index), with their raw text. Each cycle reviews them again. A held item is released into the index when the current rules no longer hold it (a rule revision), or when a judge clears it. It leaves the hold unreleased when it ages out of the retention window or the drop rule matches it. The refresher takes the judge as `hold_judge`, and none is set until Gail's Challenge-class judge exists. Every hold, flag and release is recorded by the integrity challenger.
+
+After each cycle, an integrity challenger audits every managed index. It only reports and never changes the index. Its checks are deterministic and use no LLM:
+- a feed is stale when its newest item is older than every gap in that feed's own publication history; the history is kept across cycles in `research-feed-history.json`;
+- the Fear & Greed document carries the source's newest reading, its reading matches the source's reading for that date, and its run and band figures recompute from the readings up to its own reading;
+- every item links to its publisher's domain;
+- no item holds prompt-injection text (the drop rule, the guard's flags, or the guard run again on the stored text), appears twice, or is dated in the future.
+
+Each cycle that ingests something new also records the hold and flag rates on the newly ingested items, with exact 95 % intervals and the guard's rules version. It names the held and flagged items, never their text, and records each release from hold (`subject_kind` `research_ingest`). The guard's recall is measured the same way. Each JSONL probe set placed in `probe-sets/` beside the ledger is judged once per rules version: a new set, or a rule revision, gives a new record (`subject_kind` `guard_probe_set`). Lines are `{"id", "category", "field": "title"|"summary", "text"}`. The record gives the drop, hold, flag-only and miss counts with intervals, and the missed probe ids. Sets should come from a source that never saw the rules, such as a separate agent, so recall is not measured on the probes the rules were written from.
+
+Each verdict is a challenge in the shape of Conductor's challenge ledger (`subject_kind` `research_snapshot`, ids stable per snapshot and claim). The challenges are appended to a local JSONL file and posted to Conductor when it is configured.
+- `REFINER_RESEARCH_FEED_INTEGRITY` (default `1`)
+- `REFINER_CHALLENGE_LEDGER_FILE` (default `.challenges/research-feed-integrity.jsonl` under the RAG root)
+- `REFINER_CONDUCTOR_CHALLENGES_BASE_URL` and `REFINER_CONDUCTOR_CHALLENGES_TOKEN` (both unset by default; the token needs `conductor:use`)
+
+The challenger has an adversary, the shadow set, which is off by default. For each new snapshot it writes deterministic perturbed copies beside the ledger, under `research-shadow/<owner>/<index>/`. The perturbations are prompt-injection probes, fabricated alarming headlines, a duplicate, an off-domain link, a future date, a stale feed, a tampered or lagging Fear & Greed reading, and research removed entirely. These files are never an index, and the advisor never reads them. The integrity checks run on each copy. Whether each perturbation was caught is recorded in `research-shadow-detection.jsonl`. A replay in Gail can use the same copies to measure how the advisor's actions shift.
+- `REFINER_RESEARCH_FEED_SHADOW` (default `0`)
+
 ### MCP (Model Context Protocol)
 - `POST /api/mcp/servers` — register an MCP server (admin only).
 - `GET /api/mcp/servers` — list MCP servers (admin only).

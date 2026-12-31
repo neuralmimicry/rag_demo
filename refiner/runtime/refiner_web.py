@@ -139,6 +139,10 @@ from refiner.runtime.job_policy import (
     validate_user_extra_args,
 )
 from refiner.workflows.delivery.github_actions import verify_repository_builds
+from refiner.workflows.research.feed_integrity import challenger_from_env as _feed_integrity_from_env
+from refiner.workflows.research.shadow_feed import shadow_from_env as _feed_shadow_from_env
+from refiner.workflows.research.market_feeds import HELD_FILENAME as _FEED_HELD_FILENAME
+from refiner.workflows.research.market_feeds import HoldStore as _FeedHoldStore
 from refiner.workflows.research.market_feeds import (
     FeedsConfig as ResearchFeedsConfig,
     ResearchFeedRefresher,
@@ -17184,6 +17188,7 @@ def admin_stats() -> Response:
             "llm_request_telemetry": llm_request_telemetry,
             "ai_orchestration": ai_status,
             "continuum_autoscaler": _continuum_autoscaler_status(),
+            "research_feeds": _research_feeds_status(),
             "uptime_sec": int(time.time() - APP_START_TIME),
         }
     )
@@ -20427,6 +20432,21 @@ _EXTRACTED_ASSISTANT_ADMIN_HANDLERS = build_assistant_admin_handlers(
 )
 
 
+# Set by main() when it starts the refresher.
+research_feed_refresher: Optional[ResearchFeedRefresher] = None
+
+
+def _research_feeds_status() -> Dict[str, Any]:
+    """The refresher's state for the admin statistics."""
+    if research_feed_refresher is None:
+        return {"enabled": False}
+    try:
+        return research_feed_refresher.status()
+    except Exception as exc:
+        logger.warning("research feeds: status not read: %s", type(exc).__name__)
+        return {"enabled": True, "error": "status_unavailable"}
+
+
 def _build_research_feed_refresher(env: Optional[Dict[str, str]] = None) -> Optional[ResearchFeedRefresher]:
     """Wire the public research-feed ingest to this process's RAG store.
 
@@ -20464,12 +20484,38 @@ def _build_research_feed_refresher(env: Optional[Dict[str, str]] = None) -> Opti
             metadata_store=deps.get_rag_metadata_store(),
         )
 
+    version = get_version_info()
+    source_env = os.environ if env is None else env
+    challenger_version = f"{version.get('build', '')}+{version.get('commit_short', 'unknown')}"
+    integrity = _feed_integrity_from_env(
+        source_env,
+        rag_root=rag_store.root,
+        feeds=config.feeds,
+        hurdle_pct=config.base_rates.hurdle_pct,
+        version=challenger_version,
+    )
+    shadow = None
+    if integrity is not None:
+        shadow = _feed_shadow_from_env(
+            source_env,
+            ledger_path=integrity.ledger.path,
+            feeds=config.feeds,
+            hurdle_pct=config.base_rates.hurdle_pct,
+            version=challenger_version,
+        )
+    # Held items sit beside the ledger; without one, under the RAG root's .challenges.
+    hold_store = None
+    if integrity is not None:
+        hold_store = _FeedHoldStore(os.path.join(os.path.dirname(integrity.ledger.path), _FEED_HELD_FILENAME))
     return ResearchFeedRefresher(
         config,
         rag_root=rag_store.root,
         load_index=_load,
         publish=_publish,
         prune=_prune,
+        integrity=integrity,
+        shadow=shadow,
+        hold_store=hold_store,
     )
 
 
@@ -20734,6 +20780,7 @@ if hasattr(app, "add_url_rule"):
 
 def main() -> int:
     """Run the Refiner backend Flask application."""
+    global research_feed_refresher
     # Register API documentation and health endpoints
     try:
         from refiner.api_docs import add_api_documentation_support
@@ -20754,7 +20801,7 @@ def main() -> int:
     # /proc entries (environment and memory hold the server's secrets).
     if set_process_non_dumpable(default=True):
         logger.info("Refiner server marked non-dumpable")
-    research_feeds = _build_research_feed_refresher()
+    research_feeds = research_feed_refresher = _build_research_feed_refresher()
     if research_feeds is not None:
         research_feeds.start()
         logger.info(
