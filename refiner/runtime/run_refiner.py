@@ -654,6 +654,7 @@ def _run_project_solver(
     """Execute project solver mode and print completion diagnostics."""
     from refiner.credentials import get_llm_credentials
     from refiner.project_solver import run_project_solver
+    from refiner.workflows.project_files import usable_project_path
 
     def _load_config_for_project(path: str = "config.json") -> dict:
         try:
@@ -703,7 +704,7 @@ def _run_project_solver(
     if not llm_provider:
         raise ValueError("LLM provider is required for project solving.")
 
-    out_path = output or os.path.join(project_root, "project_solution.json")
+    out_path = output or usable_project_path(project_root, "project_solution.json")
     exit_code = run_project_solver(
         project_root,
         requirements_path=requirements_path,

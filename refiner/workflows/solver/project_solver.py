@@ -14,6 +14,7 @@ OpenCode/Codex CLI fallbacks can be invoked if configured.
 """
 
 import ast
+import atexit
 import json
 import logging
 import os
@@ -27,6 +28,7 @@ import tempfile
 import time
 import uuid
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 from urllib.parse import urlparse
 
@@ -57,7 +59,7 @@ from refiner.web_research import (
 )
 from refiner.skills_engine import build_skill_context, format_skill_directives
 from refiner.refiner_ai_orchestration import build_workflow_provider, describe_provider, provider_log_summary
-from refiner.workflows.project_files import resolve_project_dir, usable_project_path
+from refiner.workflows.project_files import resolve_project_dir, resolve_project_file, usable_project_path
 from refiner.workflows.solver.agent_loop import run_agent_executor, solver_executor_mode
 from refiner.workflows.solver.verification import (
     pytest_targets_non_python,
@@ -2887,13 +2889,25 @@ def _utc_now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
-def _solver_state_root(project_root: str) -> str:
-    return os.path.join(project_root, ".refiner")
+@lru_cache(maxsize=None)
+def _temporary_state_root(project_root: str) -> str:
+    """Return a folder for the state of this run; it is removed when the process ends."""
+
+    folder = tempfile.mkdtemp(prefix="refiner-state-")
+    atexit.register(shutil.rmtree, folder, ignore_errors=True)
+    return folder
+
+
+def _solver_state_path(project_root: str, name: str) -> str:
+    """Return the path of a state file; without a place in the project it lasts for this run."""
+
+    path = resolve_project_dir(project_root, os.path.join(".refiner", name))
+    return path or os.path.join(_temporary_state_root(project_root), name)
 
 
 def _solver_episode_store(project_root: str) -> SolverEpisodeStore:
     return SolverEpisodeStore(
-        os.path.join(_solver_state_root(project_root), "solver_episodes.jsonl"),
+        _solver_state_path(project_root, "solver_episodes.jsonl"),
         max_entries=_env_int("SOLVER_EPISODE_MAX_ENTRIES", 300),
         compact_every=_env_int("SOLVER_EPISODE_COMPACT_EVERY", 25),
     )
@@ -2901,7 +2915,7 @@ def _solver_episode_store(project_root: str) -> SolverEpisodeStore:
 
 def _solver_command_trust_store(project_root: str) -> CommandTrustStore:
     return CommandTrustStore(
-        os.path.join(_solver_state_root(project_root), "command_trust.json"),
+        _solver_state_path(project_root, "command_trust.json"),
         max_shapes=_env_int("SOLVER_COMMAND_TRUST_MAX_SHAPES", 300),
     )
 
@@ -10827,7 +10841,10 @@ def _build_gitignore_entries(project_root: str) -> List[str]:
 def _ensure_gitignore(project_root: str, actions_log: List[str]) -> Optional[Dict[str, object]]:
     if not _looks_like_git_repo(project_root):
         return None
-    gitignore_path = os.path.join(project_root, ".gitignore")
+    gitignore_path = resolve_project_file(project_root, ".gitignore")
+    if gitignore_path is None:
+        actions_log.append("Left .gitignore as it is: it is not part of the project.")
+        return None
     file_existed = os.path.exists(gitignore_path)
     existing_lines: List[str] = []
     if file_existed:
