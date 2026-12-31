@@ -35,6 +35,7 @@ from urllib.parse import urlparse
 import requests
 
 from refiner.agentic_workflow import AgenticWorkflow, PhaseResult, ProgressTracker
+from refiner.ai.outcome_events import record_verdict
 from refiner.file_converter import FileConverter
 from refiner.language_detector import detect_languages
 from refiner.llm_providers import get_provider, LLMQuotaError, LLMError, request_category
@@ -7698,10 +7699,13 @@ def _run_third_party_audit(
         payload = _parse_json_payload(resp.text or "{}")
     except json.JSONDecodeError as exc:
         actions_log.append(f"Third-party audit JSON parse failed for {source.path}: {exc}")
+        record_verdict(resp, check="audit_json", verdict="fail", detail=f"JSON parse failed: {exc}")
         return None
     if not isinstance(payload, dict):
         actions_log.append(f"Third-party audit returned non-dict payload for {source.path}.")
+        record_verdict(resp, check="audit_json", verdict="fail", detail="the answer was not a JSON object")
         return None
+    record_verdict(resp, check="audit_json", verdict="pass")
     return payload
 
 
@@ -12209,6 +12213,24 @@ def run_project_solver(
     workspace_has_sources = bool(workspace_sources)
     hallucinations_by_source: Dict[str, List[str]] = {}
     inadequate_counts: Dict[str, int] = {}
+    # Ground-truth verdicts on planner answers.  "pending" is the planner
+    # answer this iteration is judging; "executing" is the answer whose plan
+    # was accepted and is being applied and verified.
+    planner_answer: Dict[str, object] = {"pending": None, "executing": None}
+
+    def _judge_planner_answer(verdict: str, reason: str, **evidence: object) -> None:
+        response = planner_answer.get("pending")
+        if response is None:
+            return
+        planner_answer["pending"] = None
+        record_verdict(response, check="solver_plan_usable", verdict=verdict, detail=reason, evidence=evidence)
+
+    def _accept_planner_answer(**evidence: object) -> None:
+        # None when the accepted plan came from a coding agent or a local
+        # intent instead of the planner answer.
+        planner_answer["executing"] = planner_answer.get("pending")
+        _judge_planner_answer("pass", "plan accepted", **evidence)
+
     opencode_used_sources: set = set()
     codingagent_used_sources: Dict[str, set] = {}
     applied_steps_by_source: Dict[str, List[Dict[str, object]]] = {}
@@ -12261,6 +12283,7 @@ def run_project_solver(
     def _record_empty_plan_retry(source_path: str, iteration: int, reason: str) -> bool:
         """Record a planner miss without consuming a logical iteration."""
         nonlocal planner_failure
+        _judge_planner_answer("fail", reason)
         count = empty_plan_attempts_by_source.get(source_path, 0) + 1
         empty_plan_attempts_by_source[source_path] = count
         _record_action(
@@ -13052,6 +13075,8 @@ def run_project_solver(
                 )
 
             payload = None
+            planner_answer["pending"] = None
+            planner_answer["executing"] = None
             codingagent_used = None
             local_intent = source_local_intent
             local_payload = _build_local_plan_from_intent(
@@ -13166,6 +13191,7 @@ def run_project_solver(
                         timeout=planner_params.get("timeout"),
                         reasoning_effort=planner_params.get("reasoning_effort"),
                     )
+                    planner_answer["pending"] = resp
                     candidate = _coerce_plan_payload(_parse_json_payload(resp.text or "{}"))
                     if candidate and isinstance(candidate.get("plan"), list):
                         usable, reason = _plan_is_usable(
@@ -13178,10 +13204,13 @@ def run_project_solver(
                             payload = candidate
                             _record_action("Using local Ollama plan.", source_actions_log)
                         else:
+                            _judge_planner_answer("fail", f"local plan rejected: {reason}")
                             _record_action(
                                 f"Ollama plan rejected ({reason}); falling back to remote.",
                                 source_actions_log,
                             )
+                    else:
+                        _judge_planner_answer("fail", "local plan had no plan list")
                 except Exception as exc:
                     _record_action(f"Ollama plan request failed: {exc}", source_actions_log)
 
@@ -13207,6 +13236,7 @@ def run_project_solver(
                         timeout=active_planner_params.get("timeout"),
                         reasoning_effort=active_planner_params.get("reasoning_effort"),
                     )
+                    planner_answer["pending"] = resp
                 except (LLMError, TimeoutError) as exc:
                     message = str(exc) or exc.__class__.__name__
                     planner_retry_attempts = planner_retry_attempts_by_source.get(source.path, 0) + 1
@@ -13244,6 +13274,7 @@ def run_project_solver(
             planner_retry_attempts_by_source.pop(source.path, None)
 
             def _maybe_codingagent_fallback(reason: str, *, requires_code: bool) -> Optional[Dict[str, object]]:
+                _judge_planner_answer("fail", reason)
                 if not requires_code:
                     return None
                 count = inadequate_counts.get(source.path, 0) + 1
@@ -13472,6 +13503,7 @@ def run_project_solver(
             fingerprint_count = fingerprint_counts.get(fingerprint, 0) + 1
             fingerprint_counts[fingerprint] = fingerprint_count
             if fingerprint_count > 1:
+                _judge_planner_answer("fail", "repeated plan", repeat_count=fingerprint_count)
                 repeated_plan_notes_by_source[source.path] = (
                     f"Plan fingerprint {fingerprint} was returned {fingerprint_count} times."
                 )
@@ -13518,6 +13550,7 @@ def run_project_solver(
             if "provider" not in payload_with_meta:
                 payload_with_meta["provider"] = llm_provider
             all_plans.append(payload_with_meta)
+            _accept_planner_answer(steps=len(plan_steps) if isinstance(plan_steps, list) else 0)
             cycle.record(
                 "plan",
                 PhaseResult.ok(
@@ -14369,6 +14402,41 @@ def run_project_solver(
                         break
 
             iteration_new_unresolved = max(0, len(unresolved_failures) - iteration_unresolved_start)
+            executing_answer = planner_answer.get("executing")
+            planner_answer["executing"] = None
+            if executing_answer is not None:
+                if replan_due_to_hallucination:
+                    plan_verdict, plan_reason = "fail", "plan referenced files or symbols that do not exist"
+                elif replan_due_to_replace:
+                    plan_verdict, plan_reason = "fail", "a replace-in-file step did not match the file"
+                elif verification_steps_executed <= 0:
+                    plan_verdict, plan_reason = "inconclusive", "no verification step ran"
+                elif replan_due_to_verification or iteration_new_unresolved > 0:
+                    plan_verdict, plan_reason = "fail", "verification failed"
+                else:
+                    plan_verdict, plan_reason = "pass", "verification passed"
+                record_verdict(
+                    executing_answer,
+                    check="solver_plan_verified",
+                    verdict=plan_verdict,
+                    detail=plan_reason,
+                    evidence={
+                        "steps_applied": iteration_steps_applied,
+                        "verification_steps": verification_steps_executed,
+                        "new_unresolved_failures": iteration_new_unresolved,
+                        "source_complete": _verification_proves_source_complete(
+                            verification_steps_executed=verification_steps_executed,
+                            behavior_test_steps_executed=behavior_test_steps_executed,
+                            requires_behavior_test=bool(source_requires_code and strict_test_coverage),
+                            replan_due_to_hallucination=replan_due_to_hallucination,
+                            replan_due_to_verification=replan_due_to_verification,
+                            replan_due_to_replace=replan_due_to_replace,
+                            defer_source=defer_source,
+                            unresolved_failures=unresolved_failures,
+                            source_path=source.path,
+                        ),
+                    },
+                )
             cycle.record(
                 "act",
                 PhaseResult.ok(

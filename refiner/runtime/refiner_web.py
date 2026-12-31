@@ -64,6 +64,7 @@ from flask import (
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
 
+from refiner.ai.outcome_events import EVENT_VERDICT, append_event, job_outcome_cause, job_outcome_event
 from refiner.llm_providers import get_provider, LLMError, LLMProvider, register_event_callback
 from refiner.rag_engine import RagIndex, RagStore
 from refiner.stt_learning import SttLearningStore
@@ -5265,8 +5266,22 @@ def _current_team_telemetry_subject() -> Optional[str]:
     return None
 
 
+def _inprocess_verdicts_path() -> str:
+    """Monthly file for verdicts on answers produced inside the web process."""
+    return os.path.join(JOB_ROOT, "outcomes", time.strftime("verdicts-%Y-%m.jsonl", time.gmtime()))
+
+
 def _handle_inprocess_llm_provider_event(event: Dict[str, Any]) -> None:
-    if not isinstance(event, dict) or event.get("type") != "llm_request":
+    if not isinstance(event, dict):
+        return
+    if event.get("type") == EVENT_VERDICT:
+        # A job process already writes its verdicts to its own events.jsonl;
+        # only the web process's verdicts (for example /api/execution/plan)
+        # need a home of their own.
+        if not os.getenv("REFINER_EVENTS_FILE"):
+            append_event(_inprocess_verdicts_path(), event)
+        return
+    if event.get("type") != "llm_request":
         return
     # Assistant/playground requests run inside the web process, so they do not
     # pass through the job stdout event reader. Persist those here instead.
@@ -7077,6 +7092,7 @@ class JobManager:
                     job.finished_at = job.updated_at
             self.jobs[job.job_id] = job
         if interrupted:
+            self._record_job_outcome(job, stage_error="interrupted_by_restart")
             job.persist(force=True)
         return True
 
@@ -7557,6 +7573,7 @@ class JobManager:
             job.set_status("failed")
             job.set_progress(100)
             job.finished_at = _now_iso()
+            self._record_job_outcome(job, blocked_error=str(exc))
             job.persist(force=True)
             self._settle_tokens(job)
             self._maybe_notify(job)
@@ -7579,6 +7596,7 @@ class JobManager:
                 job.set_status("failed")
                 job.set_progress(100)
                 job.finished_at = _now_iso()
+                self._record_job_outcome(job, finalize_error=str(exc))
                 job.persist(force=True)
                 self._settle_tokens(job)
                 self._maybe_notify(job)
@@ -7589,6 +7607,7 @@ class JobManager:
             job.finished_at = _now_iso()
             job.update_stage("finalize", "deterministic rollback committed and verified")
             job.append_log("Deterministic rollback completed successfully.")
+            self._record_job_outcome(job)
             job.persist(force=True)
             self._settle_tokens(job)
             self._maybe_notify(job)
@@ -7601,6 +7620,7 @@ class JobManager:
             job.set_status("failed")
             job.set_progress(100)
             job.finished_at = _now_iso()
+            self._record_job_outcome(job, stage_error="command_build_failed", detail=str(exc))
             job.persist(force=True)
             self._settle_tokens(job)
             self._maybe_notify(job)
@@ -7622,6 +7642,9 @@ class JobManager:
             )
             env["REFINER_EMIT_USAGE_EVENTS"] = "1"
             env["REFINER_EVENTS_FILE"] = job.events_path
+            # Lets the job's llm_request, llm_selection and llm_verdict events
+            # name the job they belong to.
+            env["REFINER_JOB_ID"] = job.job_id
             # Per-job scratch space and the minimal environment for the
             # commands the solver runs in the user's project (REFINER-G02).
             job_home, job_tmp = _job_sandbox_dirs(job.job_id)
@@ -7660,6 +7683,7 @@ class JobManager:
             job.set_status("failed")
             job.set_progress(100)
             job.finished_at = _now_iso()
+            self._record_job_outcome(job, stage_error="process_start_failed", detail=str(exc))
             job.persist(force=True)
             self._settle_tokens(job)
             self._maybe_notify(job)
@@ -7708,12 +7732,14 @@ class JobManager:
                 )
                 if self.resume_job(job.job_id):
                     return
+        finalize_error: Optional[str] = None
         if job.exit_code == 0 or (job.exit_code == 2 and solver_incomplete):
             try:
                 self._finalize_repo(job)
             except Exception as exc:
                 job.append_log(f"Repo finalize failed: {exc}")
                 job.exit_code = max(job.exit_code or 0, 1)
+                finalize_error = str(exc)
         if job.stop_requested:
             job.set_status("stopped")
         elif job.exit_code == 0 and not solver_incomplete:
@@ -7726,11 +7752,61 @@ class JobManager:
         if job.status == "failed" and job.workflow in {"project_solver", "project"} and not job.stop_requested:
             self._submit_managed_ide_fallback(job, completion_summary, completion_reason or "")
         job.append_log(f"Job finished with exit code {job.exit_code}")
+        self._record_job_outcome(job, finalize_error=finalize_error, detail=completion_reason)
         job.persist(force=True)
         self._settle_tokens(job)
         if job.status == "completed" and not completion_reason and job.token_shortfall > 0:
             job.update_stage("finalize", "tokens")
         self._maybe_notify(job)
+
+    def _record_job_outcome(
+        self,
+        job: Job,
+        *,
+        blocked_error: Optional[str] = None,
+        finalize_error: Optional[str] = None,
+        stage_error: Optional[str] = None,
+        detail: Optional[str] = None,
+    ) -> None:
+        """Append a job_outcome event with one failure-cause tag.
+
+        Recorded where the runner knows why the job ended, so the cause does
+        not have to be recovered from log text later.  Never raises.
+        """
+        try:
+            solution = None
+            primary = job.output_paths.get("primary") if isinstance(job.output_paths, dict) else None
+            if primary and os.path.exists(primary):
+                solution = _read_json_file(primary)
+            cause = job_outcome_cause(
+                status=job.status,
+                exit_code=job.exit_code,
+                solution=solution if isinstance(solution, dict) else None,
+                blocked_error=blocked_error,
+                finalize_error=finalize_error,
+                stage_error=stage_error,
+            )
+            payload = job.payload if isinstance(job.payload, dict) else {}
+            rollout = payload.get("protected_rollout") if isinstance(payload.get("protected_rollout"), dict) else {}
+            targets = [str(item) for item in rollout.get("targets") or [] if str(item or "").strip()]
+            repo_info = getattr(job, "repo_info", None) or {}
+            repo = None
+            if isinstance(repo_info, dict) and repo_info.get("repo"):
+                repo = f"{repo_info.get('owner') or ''}/{repo_info.get('repo')}".lstrip("/")
+            event = job_outcome_event(
+                job_id=job.job_id,
+                status=job.status,
+                exit_code=job.exit_code,
+                cause=cause,
+                workflow=job.workflow,
+                detail=blocked_error or finalize_error or detail,
+                targets=targets,
+                repo=repo,
+                resume_count=_safe_int(payload.get("solver_auto_resume_count"), 0),
+            )
+            append_event(job.events_path, event)
+        except Exception:
+            logger.debug("Could not record the outcome of job %s", getattr(job, "job_id", "?"), exc_info=True)
 
     def _handle_event_line(self, job: Job, line: str) -> bool:
         if not line.startswith("__RAG_EVENT__ "):

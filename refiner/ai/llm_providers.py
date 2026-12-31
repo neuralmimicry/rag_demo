@@ -43,6 +43,7 @@ import threading
 
 from refiner.refiner_ai_model_inventory import family_alias_family, resolve_ollama_model_for_request
 from refiner.runtime.env import is_trusted_llm_endpoint
+from refiner.ai.outcome_events import current_job_id, new_call_id, selection_event
 
 logger = logging.getLogger(__name__)
 
@@ -663,6 +664,7 @@ class _LLMRequestObserver:
     reasoning_effort: Optional[str]
     started_at: float = field(default_factory=time.time)
     emitted: bool = False
+    call_id: str = field(default_factory=new_call_id)
 
     @classmethod
     def begin(
@@ -703,6 +705,7 @@ class _LLMRequestObserver:
             "type": "llm_request",
             "ts": time.time(),
             "at": _iso_now(),
+            "call_id": self.call_id,
             "provider": effective_provider,
             "model": str(model or "unknown").strip() or "unknown",
             "category": self.category,
@@ -719,6 +722,9 @@ class _LLMRequestObserver:
             event["error_class"] = error_class
         if error_detail:
             event["error_detail"] = error_detail
+        job_id = current_job_id()
+        if job_id:
+            event["job_id"] = job_id
         _emit_structured_event(event)
 
     def success(self, *, provider: Optional[str], model: Optional[str], billing_metadata: Any = None) -> None:
@@ -1011,6 +1017,9 @@ class LLMResponse:
     latency_ms: Optional[int] = None
     provider: Optional[str] = None
     model: Optional[str] = None
+    # Set by LLMProvider.predict: joins this answer's llm_request,
+    # llm_selection and llm_verdict events.
+    call_id: Optional[str] = None
 
 
 class LLMProvider:
@@ -1100,6 +1109,7 @@ class LLMProvider:
             response.provider = self.name
         if not response.model:
             response.model = getattr(self, "model", None)
+        response.call_id = observer.call_id
         observer.success(
             provider=response.provider or provider_name,
             model=response.model or getattr(self, "model", None),
@@ -1109,6 +1119,9 @@ class LLMProvider:
                 billing_map=getattr(self, "billing_metadata_map", None),
             ),
         )
+        selection = selection_event(response.raw, call_id=observer.call_id, category=observer.category)
+        if selection is not None:
+            _emit_structured_event(selection)
         return response
 
     def _predict_impl(

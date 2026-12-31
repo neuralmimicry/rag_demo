@@ -1004,6 +1004,9 @@ class ConcurrentLLMProvider(LLMProvider):
                     "status": "ok" if result.response else "error",
                     "error_class": type(result.error).__name__ if result.error else None,
                     "error": str(result.error) if result.error else None,
+                    # The child call's own id, so its llm_request and any
+                    # Gail-side selection join to this outer selection.
+                    "call_id": getattr(result.response, "call_id", None),
                 }
                 for result in (successful + failures)
             ],

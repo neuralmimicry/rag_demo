@@ -11,7 +11,8 @@ SOURCE = Path(__file__).resolve().parents[1] / 'refiner/runtime/refiner_web.py'
 def manager_type():
     tree = ast.parse(SOURCE.read_text())
     original = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'JobManager')
-    methods = {'__init__', '_rehydrate_after_startup', '_remember_loaded_job', 'reconcile_tokens', '_cleanup_old_jobs'}
+    methods = {'__init__', '_rehydrate_after_startup', '_remember_loaded_job', 'reconcile_tokens', '_cleanup_old_jobs',
+               '_record_job_outcome'}
     original.body = [n for n in original.body if isinstance(n, ast.FunctionDef) and n.name in methods]
     module = ast.Module(body=[ast.ImportFrom(module='__future__', names=[ast.alias(name='annotations')], level=0), original], type_ignores=[])
     ast.fix_missing_locations(module)
@@ -20,7 +21,7 @@ def manager_type():
     env = {'threading': threading, 'queue': __import__('queue'), 'DEFAULT_WORKERS': 1, '_JOB_RUNTIME_READY': ready,
            '_ensure_dirs': lambda: None, '_now_iso': lambda: '2026-10-26T20:00:00Z',
            '_timestamp_sort_key': str, 'JOB_RETENTION_DAYS': 0,
-           'logger': types.SimpleNamespace(warning=lambda *a: None)}
+           'logger': types.SimpleNamespace(warning=lambda *a: None, debug=lambda *a, **k: None)}
     exec(compile(module, str(SOURCE), 'exec'), env)
     return env['JobManager']
 
