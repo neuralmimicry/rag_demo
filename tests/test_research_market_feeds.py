@@ -8,6 +8,7 @@ their content.
 import json
 import os
 import threading
+import types
 
 import flask
 import pytest
@@ -397,6 +398,33 @@ def test_gail_research_query_returns_cited_matches_after_refresh(monkeypatch, tm
 @pytest.mark.skipif(not HAS_REAL_FLASK, reason="Flask integration tests require a real Flask runtime")
 def test_refresher_is_not_built_when_disabled() -> None:
     assert refiner_web._build_research_feed_refresher({"REFINER_RESEARCH_FEEDS_ENABLED": "0"}) is None
+
+
+@pytest.mark.skipif(not HAS_REAL_FLASK, reason="Flask integration tests require a real Flask runtime")
+def test_admin_statistics_show_how_many_items_are_held(monkeypatch) -> None:
+    held = {"enabled": True, "running": True, "held": 1,
+            "held_items": [{"item_id": "bank-press-1", "feed_id": "bank-press", "reasons": ["turn-marker"]}]}
+    monkeypatch.setattr(refiner_web, "_current_user", lambda: "someone")
+    monkeypatch.setattr(refiner_web, "_is_admin_user", lambda user: user == "admin")
+    monkeypatch.setattr(refiner_web, "_ai_orchestration_status", lambda **_: {})
+    monkeypatch.setattr(refiner_web.user_store, "has_users", lambda: True)
+
+    with refiner_web.app.test_client() as client:
+        assert client.get("/api/admin/stats").status_code == 403
+        monkeypatch.setattr(refiner_web, "_current_user", lambda: "admin")
+        assert client.get("/api/admin/stats").get_json()["research_feeds"] == {"enabled": False}
+        monkeypatch.setattr(refiner_web, "research_feed_refresher", types.SimpleNamespace(status=lambda: held))
+        assert client.get("/api/admin/stats").get_json()["research_feeds"] == held
+        # The public health answer does not tell what was held.
+        assert "research_feeds" not in client.get("/api/health").get_json()
+
+        def _broken():
+            raise OSError("no such file")
+
+        monkeypatch.setattr(refiner_web, "research_feed_refresher", types.SimpleNamespace(status=_broken))
+        assert client.get("/api/admin/stats").get_json()["research_feeds"] == {
+            "enabled": True, "error": "status_unavailable"
+        }
 
 
 def test_importing_the_app_starts_no_refresher_thread() -> None:

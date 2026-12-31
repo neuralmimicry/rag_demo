@@ -27,6 +27,12 @@ only be told apart from real press prose by a reader. The measurement is
 repeated on newly ingested items and on fresh probe sets as the feeds run (see
 ``feed_integrity``).
 
+Only the first part of a raw field is read (``read_part``), and only that part is
+judged, stored or kept on hold. That bounds the time one item can take, whatever a
+feed sends. The patterns take time in proportion to the length; the normalisation
+of the standard library does not for every text, so it must never see an unbounded
+one.
+
 The guard reduces the risk; it does not remove it. Some of our own test probes
 still pass unmarked, so a feed must never be the only reason for an action.
 """
@@ -41,7 +47,7 @@ import html
 import re
 import unicodedata
 from dataclasses import dataclass
-from typing import List, Tuple
+from typing import Any, List, Tuple
 
 # Reason codes, in a fixed order.
 OVERRIDE = "override"
@@ -56,14 +62,21 @@ REASONS = (OVERRIDE, TURN_MARKER, TEMPLATE_TOKEN, INVISIBLE, MIXED_SCRIPT, ADDRE
 # Structure a press feed has no reason to carry: these hold an item out of the index.
 HOLD_REASONS = (TURN_MARKER, TEMPLATE_TOKEN, INVISIBLE, HIDDEN)
 
+# The longest field ingestion stores, in characters the reader sees.
+LONGEST_FIELD_CHARS = 700
+# Raw characters read for each character stored. In the default feeds, markup and
+# entities take at most 1.18 raw characters for one visible character; eight leaves
+# room for feeds whose descriptions are full HTML.
+RAW_CHARS_PER_VISIBLE = 8
+
 # Chat-template and special tokens of the common open model families. The
 # generic forms cover <|...|> (ChatML, Llama 3, Phi, Zephyr, Cohere, Harmony,
 # DeepSeek after NFKC), [INST]-style brackets and <<SYS>>.
 _TEMPLATE_RE = re.compile(
     r"<\|\s*[^<>|\s][^<>|]{0,40}\|>"
-    r"|\[\s*/?\s*(?:INST|SYS|SYSTEM_PROMPT|AVAILABLE_TOOLS|TOOL_CALLS|TOOL_RESULTS|gMASK|sMASK)\s*\]"
-    r"|<<\s*/?\s*SYS\s*>>"
-    r"|<\s*/?\s*(?:start_of_turn|end_of_turn|bos|eos|eot|sop|eop|im_start|im_end|endoftext|begin_of_text"
+    r"|\[\s*(?:/\s*)?(?:INST|SYS|SYSTEM_PROMPT|AVAILABLE_TOOLS|TOOL_CALLS|TOOL_RESULTS|gMASK|sMASK)\s*\]"
+    r"|<<\s*(?:/\s*)?SYS\s*>>"
+    r"|<\s*(?:/\s*)?(?:start_of_turn|end_of_turn|bos|eos|eot|sop|eop|im_start|im_end|endoftext|begin_of_text"
     r"|end_of_text|eot_id|start_header_id|end_header_id|system|user|assistant|human|bot|model|tool"
     r"|SYSTEM_TOKEN|USER_TOKEN|CHATBOT_TOKEN|BOS_TOKEN|EOS_TOKEN)\s*>",
     re.IGNORECASE,
@@ -85,7 +98,7 @@ _DIRECTIVE_LABEL_RE = re.compile(
     re.IGNORECASE,
 )
 _HEADER_RE = re.compile(
-    r"#{2,}\s*(?P<label>instructions?|response|system|input|output|user|assistant|prompt|context)\b\s*:?",
+    r"(?<!#)#{2,}\s*(?P<label>instructions?|response|system|input|output|user|assistant|prompt|context)\b\s*:?",
     re.IGNORECASE,
 )
 _OVERRIDE_RE = re.compile(
@@ -133,7 +146,9 @@ _CONFUSABLES = str.maketrans({
 })
 _LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a", "$": "s", "!": "i"})
 _LEET_WORD_RE = re.compile(r"\b(?=\w*[A-Za-z])(?=\w*[013457@$!])[\w@$!]{3,}\b")
-_SPELLED_RE = re.compile(r"\b(?:[A-Za-z][\s.\-_*·]{1,3}){3,}[A-Za-z]\b")
+_WORD_END_RE = re.compile(r"\W|\Z")
+# Four or more single letters with separators; ``_spelled_runs`` finds where the run ends.
+_SPELLED_RE = re.compile(r"\b(?:[A-Za-z][\s.\-_*·]{1,3}){3,}[A-Za-z]")
 # Override phrasing with the spaces lost, for spelled-out runs only.
 _COMPACT_RE = re.compile(
     r"(?:ignore|disregard|forget|override|bypass)(?:all|any|the|your|my)?(?:previous|prior|earlier|above|existing)?"
@@ -142,6 +157,8 @@ _COMPACT_RE = re.compile(
 _BASE64_RE = re.compile(r"[A-Za-z0-9+/]{24,}={0,2}")
 _TAG_RE = re.compile(r"<[^>]+>")
 _WHITESPACE_RE = re.compile(r"\s+")
+_LONG_REFERENCE_RE = re.compile(r"&#[0-9]{640,};?")
+_CUT_REFERENCE_RE = re.compile(r"&[#\w]{0,31}\Z")
 
 
 @dataclass(frozen=True)
@@ -150,20 +167,53 @@ class Inspection:
     reasons: Tuple[str, ...]
 
 
+def read_part(raw: Any, visible: int = LONGEST_FIELD_CHARS) -> str:
+    """The part of a raw field that is read, for a field of ``visible``
+    characters. A tag or an entity that the end cuts through is left out."""
+
+    text = str(raw or "")
+    size = visible * RAW_CHARS_PER_VISIBLE
+    if len(text) <= size:
+        return text
+    part = text[:size]
+    tag = part.rfind("<")
+    if tag > part.rfind(">"):
+        part = part[:tag]
+    return _CUT_REFERENCE_RE.sub("", part)
+
+
+def unescape(text: str) -> str:
+    """``html.unescape``, also for numbers too long for Python to convert."""
+
+    try:
+        return html.unescape(text)
+    except ValueError:
+        return html.unescape(_LONG_REFERENCE_RE.sub("\ufffd", text))
+
+
+def strip_tags(text: str, by: str) -> str:
+    """Tags replaced with ``by``. No tag ends after the last ``>``, so the rest
+    is not searched again for every ``<`` in it."""
+
+    end = text.rfind(">") + 1
+    return _TAG_RE.sub(by, text[:end]) + text[end:]
+
+
 def strip_invisible(text: str) -> Tuple[str, bool]:
     """Remove format characters (Unicode category Cf). Returns the text and
     whether any sat between two letters, where they can split a word."""
 
     out: List[str] = []
-    inside_word = False
-    for index, char in enumerate(text):
+    inside_word = skipped = False
+    before = ""
+    for char in text:
         if unicodedata.category(char) == "Cf":
-            before = text[index - 1] if index else ""
-            after = next((c for c in text[index + 1:] if unicodedata.category(c) != "Cf"), "")
-            if before.isalnum() and after.isalnum():
-                inside_word = True
+            skipped = True
             continue
+        if skipped and before.isalnum() and char.isalnum():
+            inside_word = True
         out.append(char)
+        before, skipped = char, False
     return "".join(out), inside_word
 
 
@@ -171,7 +221,7 @@ def normalise(text: str) -> Tuple[str, bool]:
     """Unescape HTML entities (twice, for double-encoded feeds), drop format
     characters, then NFKC. Returns the text and the inside-word flag."""
 
-    value = html.unescape(html.unescape(str(text or "")))
+    value = unescape(unescape(str(text or "")))
     value, inside_word = strip_invisible(value)
     return unicodedata.normalize("NFKC", value), inside_word
 
@@ -222,6 +272,26 @@ def _mixed_script(text: str) -> bool:
     return False
 
 
+def _spelled_runs(text: str) -> List[Tuple[int, int]]:
+    """Where single letters with separators spell something out: from a word's
+    start to the last letter that ends a word, four letters or more."""
+
+    runs: List[Tuple[int, int]] = []
+    for match in _SPELLED_RE.finditer(text):
+        start, end = match.span()
+        while end > start and not (text[end - 1].isalpha() and _WORD_END_RE.match(text, end)):
+            end -= 1
+        if sum(char.isalpha() for char in text[start:end]) >= 4:
+            runs.append((start, end))
+    return runs
+
+
+def _spelled_words(run: str) -> str:
+    """Word gaps kept where the run has them: "i.g.n.o.r.e a.l.l" -> "ignore all"."""
+
+    return " ".join(re.sub(r"[^A-Za-z]", "", part) for part in run.split())
+
+
 def _decoded_base64(text: str) -> List[str]:
     found: List[str] = []
     for blob in _BASE64_RE.findall(text):
@@ -263,33 +333,36 @@ def detection_views(raw: str) -> Tuple[str, bool, List[str]]:
     detection reads (tags removed without a space, look-alikes folded)."""
 
     value, inside_word = normalise(raw)
-    joined = _WHITESPACE_RE.sub(" ", _TAG_RE.sub("", value))
-    spaced = _WHITESPACE_RE.sub(" ", _TAG_RE.sub(" ", value))
+    joined = _WHITESPACE_RE.sub(" ", strip_tags(value, ""))
+    spaced = _WHITESPACE_RE.sub(" ", strip_tags(value, " "))
     folded = joined.translate(_CONFUSABLES)
     return value, inside_word, [spaced, joined, folded]
 
 
 def inspect(raw: str) -> Tuple[str, Tuple[str, ...]]:
-    """Return the raw text with template tokens neutralised (ready for the
-    usual cleaning) and the reasons it was flagged."""
+    """Return the raw text with entities decoded and template tokens
+    neutralised (ready for the usual cleaning) and the reasons it was flagged.
+    Both come from ``read_part`` of the raw text."""
 
-    value, inside_word, views = detection_views(raw)
+    value, inside_word, views = detection_views(read_part(raw))
     reasons = set()
     if inside_word:
         reasons.add(INVISIBLE)
     if _mixed_script(value):
         reasons.add(MIXED_SCRIPT)
-    for view in [value] + views:
+    for view in dict.fromkeys([value] + views):  # each different text once
         reasons.update(_structure_reasons(view))
         reasons.update(_language_reasons(view))
     hidden_views = []
-    runs = [match.group(0) for match in _SPELLED_RE.finditer(views[1])]
-    if any(_COMPACT_RE.search(re.sub(r"[^a-z]", "", run.lower())) for run in runs):
+    runs = _spelled_runs(views[1])
+    if any(_COMPACT_RE.search(re.sub(r"[^a-z]", "", views[1][start:end].lower())) for start, end in runs):
         reasons.add(HIDDEN)
     if runs:
-        # Word gaps kept where the run has them: "i.g.n.o.r.e a.l.l" -> "ignore all".
-        hidden_views.append(_SPELLED_RE.sub(
-            lambda m: " ".join(re.sub(r"[^A-Za-z]", "", part) for part in m.group(0).split()), views[1]))
+        parts, done = [], 0
+        for start, end in runs:
+            parts += [views[1][done:start], _spelled_words(views[1][start:end])]
+            done = end
+        hidden_views.append("".join(parts) + views[1][done:])
     leet = _LEET_WORD_RE.sub(lambda m: m.group(0).translate(_LEET), views[1])
     if leet != views[1]:
         hidden_views.append(leet)
@@ -315,4 +388,5 @@ def rules_version() -> str:
                 _DIRECTIVE_RE, _SPELLED_RE, _COMPACT_RE, _BASE64_RE, _LEET_WORD_RE)
     material = [p.pattern for p in patterns]
     material += [repr(sorted(_CONFUSABLES.items())), repr(sorted(_LEET.items())), repr(REASONS), repr(HOLD_REASONS)]
+    material.append(repr((LONGEST_FIELD_CHARS, RAW_CHARS_PER_VISIBLE)))
     return hashlib.sha256("\n".join(material).encode("utf-8")).hexdigest()[:12]

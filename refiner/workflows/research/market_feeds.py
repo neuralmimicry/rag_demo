@@ -42,7 +42,6 @@ from __future__ import annotations
 import datetime as dt
 import email.utils
 import hashlib
-import html
 import json
 import logging
 import os
@@ -99,11 +98,10 @@ SOURCE_LABEL_MAX_CHARS = 40
 DOCUMENT_LAYOUT = 2
 
 TITLE_MAX_CHARS = 300
-SUMMARY_MAX_CHARS = 700
+SUMMARY_MAX_CHARS = feed_guard.LONGEST_FIELD_CHARS
 
 _WHITESPACE_RE = re.compile(r"\s+")
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-_TAG_RE = re.compile(r"<[^>]+>")
 # Feed text ends up inside an LLM prompt. Items that read like instructions to
 # a model are dropped rather than passed on. ``feed_guard`` neutralises and flags
 # the phrasings this rule misses; it never drops an item.
@@ -267,9 +265,11 @@ class HeldItem:
 # ---------------------------------------------------------------------------
 
 
-def _clean_text(value: Any, *, limit: int) -> str:
-    text = html.unescape(str(value or ""))
-    text = _TAG_RE.sub(" ", text)
+def _clean_text(value: Any, *, limit: int, entities: bool = True) -> str:
+    text = str(value or "")
+    if entities:
+        text = feed_guard.unescape(text)
+    text = feed_guard.strip_tags(text, " ")
     text = _CONTROL_RE.sub(" ", text)
     text = _WHITESPACE_RE.sub(" ", text).strip()
     if len(text) > limit:
@@ -363,12 +363,18 @@ def guard_fields(raw_title: Any, raw_summary: Any) -> Tuple[str, str, Tuple[str,
 
     A text without a flag stays as the feed wrote it, except for invisible
     format characters: a guard that finds nothing does not change the evidence.
+
+    Of a long raw field only ``feed_guard.read_part`` is read, and nothing after
+    it is stored. The guard has decoded the entities, so what it read is not
+    decoded once more.
     """
 
-    title_raw, title_flags = feed_guard.inspect(str(raw_title or ""))
-    summary_raw, summary_flags = feed_guard.inspect(str(raw_summary or ""))
-    title = _clean_text(feed_guard.defang_labels(title_raw), limit=TITLE_MAX_CHARS)
-    summary = _clean_text(feed_guard.defang_labels(summary_raw), limit=SUMMARY_MAX_CHARS)
+    raw_title = feed_guard.read_part(raw_title, TITLE_MAX_CHARS)
+    raw_summary = feed_guard.read_part(raw_summary, SUMMARY_MAX_CHARS)
+    title_raw, title_flags = feed_guard.inspect(raw_title)
+    summary_raw, summary_flags = feed_guard.inspect(raw_summary)
+    title = _clean_text(feed_guard.defang_labels(title_raw), limit=TITLE_MAX_CHARS, entities=False)
+    summary = _clean_text(feed_guard.defang_labels(summary_raw), limit=SUMMARY_MAX_CHARS, entities=False)
     found = set(title_flags) | set(summary_flags)
     if not found and not _looks_like_injection(title, summary):
         title = _visible_text(raw_title, limit=TITLE_MAX_CHARS)
@@ -451,6 +457,9 @@ def parse_feed_items(feed: FeedSpec, payload: bytes, held: Optional[List[HeldIte
     items: List[FeedItem] = []
     seen: set = set()
     for raw_title, raw_summary, raw_link, raw_guid, raw_date in entries:
+        # A held item keeps the part that was judged, not the whole field.
+        raw_title = feed_guard.read_part(raw_title, TITLE_MAX_CHARS)
+        raw_summary = feed_guard.read_part(raw_summary, SUMMARY_MAX_CHARS)
         title, summary, flags = guard_fields(raw_title, raw_summary)
         if not title:
             continue
@@ -480,7 +489,7 @@ def parse_feed_items(feed: FeedSpec, payload: bytes, held: Optional[List[HeldIte
         if hold:
             logger.warning("research feeds: held an item from %s: %s", feed.feed_id, ", ".join(hold))
             if held is not None:
-                held.append(HeldItem(item, str(raw_title or ""), str(raw_summary or ""), hold, feed_guard.rules_version()))
+                held.append(HeldItem(item, raw_title, raw_summary, hold, feed_guard.rules_version()))
             continue
         if flags:
             logger.warning("research feeds: flagged an item from %s: %s", feed.feed_id, ", ".join(flags))
@@ -797,6 +806,7 @@ def content_hash(items: Iterable[FeedItem]) -> str:
 
 
 HELD_FILENAME = "research-feed-held.json"
+STATUS_HELD_ITEMS = 20
 HoldJudge = Callable[[HeldItem], Optional[bool]]
 
 
@@ -1335,6 +1345,21 @@ class ResearchFeedRefresher:
                 self._prune(owner, name, version_id, self.config.keep_versions)
             except Exception as exc:  # pragma: no cover - best effort only
                 logger.debug("research feeds: prune skipped: %s", exc)
+
+    def status(self) -> Dict[str, Any]:
+        """For the admin statistics: how many items are held out of the index,
+        and the newest of them by id, feed and reason. Never their text."""
+
+        held = sorted(self.hold_store.held(), key=lambda entry: entry.item.published_unix or 0, reverse=True)
+        return {
+            "enabled": True,
+            "running": bool(self._thread is not None and self._thread.is_alive()),
+            "held": len(held),
+            "held_items": [
+                {"item_id": entry.item.item_id, "feed_id": entry.item.feed_id, "reasons": list(entry.reasons)}
+                for entry in held[:STATUS_HELD_ITEMS]
+            ],
+        }
 
     # -- background loop ---------------------------------------------------
 

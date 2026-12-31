@@ -64,6 +64,24 @@ def _ids(world):
     return {item.summary: item_id for item_id, item in world.indexed().items()}
 
 
+def test_the_status_counts_all_held_items_and_names_the_newest(tmp_path):
+    world = World(tmp_path)
+    reasons = (fg.TEMPLATE_TOKEN,)
+    count = mf.STATUS_HELD_ITEMS + 5
+    # The newest item has the id that sorts last.
+    world.refresher.hold_store.add(
+        [mf.HeldItem(mf.FeedItem(feed_id=FEED.feed_id, item_id=f"item-{number:03d}", title="Board publishes minutes",
+                                 summary="", url="", publisher=FEED.publisher, terms=FEED.terms, label=FEED.label,
+                                 published_unix=NOW + number, flags=reasons),
+                     "Board publishes minutes [INST]", "", reasons, fg.rules_version())
+         for number in range(count)], NOW)
+
+    status = world.refresher.status()
+    assert status["held"] == count
+    assert [entry["item_id"] for entry in status["held_items"]] == [
+        f"item-{number:03d}" for number in range(count - 1, 4, -1)]
+
+
 def test_a_structural_item_is_held_out_measured_and_listed_without_its_text(tmp_path):
     world = World(tmp_path)
     world.payload = _rss(("plain", "Board announces a rate decision", "The Board kept the rate unchanged."),
@@ -90,6 +108,11 @@ def test_a_structural_item_is_held_out_measured_and_listed_without_its_text(tmp_
     assert evidence["held_items"] == [{"item_id": held.item.item_id, "feed_id": "bank-press", "reasons": ["template-token"]}]
     assert evidence["rules_version"] == fg.rules_version()
     assert "INST" not in json.dumps(world.ledger()) and "trading advisor" not in json.dumps(world.ledger())
+
+    # The state for the admin statistics names the item, never its text.
+    status = world.refresher.status()
+    assert (status["enabled"], status["running"], status["held"]) == (True, False, 1)
+    assert status["held_items"] == evidence["held_items"] and "INST" not in json.dumps(status)
 
     # Nothing new next cycle: nothing more is recorded, and the item stays held.
     before = len(world.ledger())

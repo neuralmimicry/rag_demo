@@ -17188,6 +17188,7 @@ def admin_stats() -> Response:
             "llm_request_telemetry": llm_request_telemetry,
             "ai_orchestration": ai_status,
             "continuum_autoscaler": _continuum_autoscaler_status(),
+            "research_feeds": _research_feeds_status(),
             "uptime_sec": int(time.time() - APP_START_TIME),
         }
     )
@@ -20431,6 +20432,21 @@ _EXTRACTED_ASSISTANT_ADMIN_HANDLERS = build_assistant_admin_handlers(
 )
 
 
+# Set by main() when it starts the refresher.
+research_feed_refresher: Optional[ResearchFeedRefresher] = None
+
+
+def _research_feeds_status() -> Dict[str, Any]:
+    """The refresher's state for the admin statistics."""
+    if research_feed_refresher is None:
+        return {"enabled": False}
+    try:
+        return research_feed_refresher.status()
+    except Exception as exc:
+        logger.warning("research feeds: status not read: %s", type(exc).__name__)
+        return {"enabled": True, "error": "status_unavailable"}
+
+
 def _build_research_feed_refresher(env: Optional[Dict[str, str]] = None) -> Optional[ResearchFeedRefresher]:
     """Wire the public research-feed ingest to this process's RAG store.
 
@@ -20764,6 +20780,7 @@ if hasattr(app, "add_url_rule"):
 
 def main() -> int:
     """Run the Refiner backend Flask application."""
+    global research_feed_refresher
     # Register API documentation and health endpoints
     try:
         from refiner.api_docs import add_api_documentation_support
@@ -20784,7 +20801,7 @@ def main() -> int:
     # /proc entries (environment and memory hold the server's secrets).
     if set_process_non_dumpable(default=True):
         logger.info("Refiner server marked non-dumpable")
-    research_feeds = _build_research_feed_refresher()
+    research_feeds = research_feed_refresher = _build_research_feed_refresher()
     if research_feeds is not None:
         research_feeds.start()
         logger.info(
