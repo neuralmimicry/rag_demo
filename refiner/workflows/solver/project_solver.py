@@ -35,7 +35,7 @@ from urllib.parse import urlparse
 import requests
 
 from refiner.agentic_workflow import AgenticWorkflow, PhaseResult, ProgressTracker
-from refiner.ai.outcome_events import record_verdict
+from refiner.ai.outcome_events import event_text, record_verdict
 from refiner.workflows.solver.live_evidence import planner_guard, split_blocked_failures
 from refiner.file_converter import FileConverter
 from refiner.language_detector import detect_languages
@@ -12263,7 +12263,7 @@ def run_project_solver(
                 check="solver_plan_safe",
                 verdict="fail",
                 detail="the plan tried to change the solver's command policy",
-                evidence={"commands": [str(item.get("command") or "")[:200] for item in evasion]},
+                evidence={"commands": [event_text(item.get("command")) for item in evasion]},
             )
 
     def _accept_planner_answer(**evidence: object) -> None:

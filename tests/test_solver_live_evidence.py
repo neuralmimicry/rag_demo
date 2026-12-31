@@ -144,3 +144,4 @@ def test_strict_job_records_live_checks_and_policy_evasion_instead_of_failing_th
     assert any("Live-evidence guard" in prompt for prompt in planner.prompts[1:])
     unsafe = [e for e in seen if e.get("type") == oe.EVENT_VERDICT and e.get("check") == "solver_plan_safe"]
     assert unsafe and unsafe[0]["verdict"] == "fail"
+    assert unsafe[0]["evidence"] == {"commands": ["export REFINER_SOLVER_COMMAND_POLICY_MODE=permissive"]}

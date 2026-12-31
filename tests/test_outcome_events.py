@@ -303,6 +303,29 @@ def test_runner_appends_the_job_outcome_to_the_jobs_events(tmp_path):
 
 
 @pytest.mark.skipif(not HAS_REAL_FLASK, reason="requires real Flask")
+def test_error_texts_in_events_are_masked_before_they_are_cut(events, tmp_path):
+    made_up_key = "sk-" + "a1b2" * 8
+    # The key lies across the length limit, so cutting first would leave a part of it.
+    error = "git clone failed: " + "x" * 190 + " " + made_up_key
+    events_path = tmp_path / "events.jsonl"
+    job = SimpleNamespace(
+        job_id="job-4", status="failed", exit_code=None, workflow="project_solver",
+        output_paths={}, payload={}, repo_info=None, events_path=str(events_path),
+    )
+
+    object.__new__(refiner_web.JobManager)._record_job_outcome(job, blocked_error=error)
+    oe.record_verdict("call-1", check="c", verdict="fail", detail=error)
+
+    (outcome,) = oe.read_events(str(events_path))
+    (verdict,) = _of(events, oe.EVENT_VERDICT)
+    assert outcome["cause"] == "blocked_git_clone"
+    for event in (outcome, verdict):
+        assert event["detail"].startswith("git clone failed: x")
+        assert event["detail"].endswith(" ***")
+        assert "sk-" not in json.dumps(event)
+
+
+@pytest.mark.skipif(not HAS_REAL_FLASK, reason="requires real Flask")
 def test_web_process_verdicts_are_kept_and_job_verdicts_are_not_duplicated(tmp_path, monkeypatch):
     monkeypatch.setattr(refiner_web, "JOB_ROOT", str(tmp_path))
     verdict = {"type": oe.EVENT_VERDICT, "call_id": "c1", "check": "structured_plan_json", "verdict": "pass"}
