@@ -98,7 +98,7 @@ def _extract_js_symbols(text: str) -> List[str]:
     names = set()
     for match in re.finditer(r"\b(class|function)\s+([A-Za-z_][A-Za-z0-9_]*)", text):
         names.add(match.group(2))
-    for match in re.finditer(r"\bconst\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:async\s+)?\\(?", text):
+    for match in re.finditer(r"\bconst\s+([A-Za-z_][A-Za-z0-9_]*)\s*=", text):
         names.add(match.group(1))
     for match in re.finditer(r"\bexport\s+(?:default\s+)?(?:class|function)\s+([A-Za-z_][A-Za-z0-9_]*)", text):
         names.add(match.group(1))
@@ -142,6 +142,7 @@ class RepoIndex:
         if extra_ignored:
             ignored.update({p for p in extra_ignored if p})
         summaries: List[RepoFileSummary] = []
+        real_root = os.path.realpath(root)
         for dirpath, dirs, files in os.walk(root):
             dirs[:] = [d for d in dirs if d not in ignored]
             rel_dir = os.path.relpath(dirpath, root)
@@ -152,6 +153,9 @@ class RepoIndex:
                 if rel_path.startswith(".."):
                     continue
                 abs_path = os.path.join(root, rel_path)
+                if not os.path.realpath(abs_path).startswith(real_root + os.sep):
+                    # A link that leads out of the repository is not part of it.
+                    continue
                 try:
                     size = os.path.getsize(abs_path)
                 except Exception:

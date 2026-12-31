@@ -1042,14 +1042,15 @@ def _write_solver_context(
 def _extract_req_ids(text: str) -> List[str]:
     if not text:
         return []
-    return sorted({match.group(0) for match in re.finditer(r"REQ-\\d+", text, re.IGNORECASE)})
+    return sorted({match.group(0) for match in re.finditer(r"\b(?:GLOBAL-)?REQ-\d+", text, re.IGNORECASE)})
 
 
 def _extract_paths(text: str) -> List[Dict[str, str]]:
     if not text:
         return []
     pattern = re.compile(
-        r"(?P<path>[\\w./\\\\-]+\\.(?:py|rs|go|c|cc|cpp|cxx|h|hpp|hxx|js|ts|tsx|jsx|java|cs|rb|php|sh|ps1)):(?P<line>\\d+)",
+        r"(?<![\w./\\-])"
+        r"(?P<path>[\w./\\-]+\.(?:py|rs|go|c|cc|cpp|cxx|h|hpp|hxx|js|ts|tsx|jsx|java|cs|rb|php|sh|ps1)):(?P<line>\d+)",
         re.IGNORECASE,
     )
     results = []
@@ -1078,7 +1079,7 @@ def _extract_symbol_hints(text: str) -> List[str]:
     name_err = re.search(r"NameError: name '([^']+)' is not defined", text)
     if name_err:
         hints.add(name_err.group(1))
-    for match in re.finditer(r"\\b([A-Za-z_][A-Za-z0-9_]*)\\b", text):
+    for match in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\b", text):
         token = match.group(1)
         if len(token) >= 4 and token[0].isupper():
             hints.add(token)
@@ -1135,6 +1136,27 @@ def _looks_like_requirements_doc(path: str) -> bool:
     return "requirement" in basename or "spec" in basename
 
 
+def _cap_excerpt(text: str) -> str:
+    """Keep an excerpt readable: a line of generated code can be a whole file."""
+
+    lines = (text or "").strip().splitlines()[:6]
+    return "\n".join(line if len(line) <= 240 else line[:240] + "..." for line in lines)
+
+
+def _path_in_project(project_root: str, raw_path: str) -> Optional[str]:
+    """Return a path from a failure text relative to the project, or None.
+
+    A failure text can name any file, such as a library of the interpreter.
+    Only files of the project, with links resolved, are shown to the solver.
+    """
+
+    root = os.path.realpath(project_root)
+    path = os.path.realpath(os.path.join(root, raw_path))
+    if not path.startswith(root + os.sep):
+        return None
+    return os.path.relpath(path, root)
+
+
 def _excerpt_for_path(path: str, line: Optional[int]) -> str:
     if not path or not os.path.exists(path):
         return ""
@@ -1148,44 +1170,42 @@ def _excerpt_for_path(path: str, line: Optional[int]) -> str:
     idx = (line - 1) if line and line > 0 else 0
     start = max(idx - 3, 0)
     end = min(idx + 3, len(lines))
-    excerpt = "".join(lines[start:end]).strip()
-    return excerpt
+    return _cap_excerpt("".join(lines[start:end]))
 
 
 def _focus_files_from_failure(project_root: str, summary: str) -> Dict[str, Any]:
     paths = _extract_paths(summary)
     req_ids = _extract_req_ids(summary)
     hints = _extract_symbol_hints(summary)
-    focus_files: List[Dict[str, Any]] = []
+    focus_files: Dict[str, Dict[str, Any]] = {}
 
-    for entry in paths[:4]:
-        raw_path = entry.get("path")
-        line = int(entry.get("line") or 0)
-        abs_path = raw_path
-        if raw_path and not os.path.isabs(raw_path):
-            abs_path = os.path.join(project_root, raw_path)
-        excerpt = _excerpt_for_path(abs_path, line)
-        focus_files.append(
-            {
-                "path": raw_path,
-                "line": line,
-                "excerpt": excerpt,
-            }
-        )
+    for entry in paths:
+        path = _path_in_project(project_root, entry["path"])
+        if path is None or path in focus_files:
+            continue
+        if len(focus_files) >= 4:
+            break
+        line = int(entry["line"])
+        excerpt = _excerpt_for_path(os.path.join(project_root, path), line)
+        focus_files[path] = {"path": path, "line": line, "excerpt": excerpt}
 
     if len(focus_files) < 4 and hints:
         try:
             repo_index = RepoIndex.build(project_root, max_files=200)
             for hint in hints:
-                matches = repo_index.search(hint, limit=3)
-                for match in matches:
+                for match in repo_index.search(hint, limit=3):
                     if len(focus_files) >= 4:
                         break
-                    focus_files.append({"path": match.path, "line": None, "excerpt": match.excerpt})
-        except Exception:
-            pass
+                    if match.path not in focus_files:
+                        focus_files[match.path] = {
+                            "path": match.path,
+                            "line": None,
+                            "excerpt": _cap_excerpt(match.excerpt),
+                        }
+        except Exception as exc:
+            logger.warning("No file hints for the failure: repository index failed: %s: %s", type(exc).__name__, exc)
 
-    return {"focus_files": focus_files, "req_ids": req_ids, "hints": hints}
+    return {"focus_files": list(focus_files.values()), "req_ids": req_ids, "hints": hints}
 
 
 def _recent_git_changes(project_root: str, max_files: int = 8) -> List[str]:
