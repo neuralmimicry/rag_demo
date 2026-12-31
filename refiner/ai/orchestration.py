@@ -33,6 +33,14 @@ from refiner.refiner_ai_routing_profiles import (
     workflow_tags as routing_workflow_tags,
 )
 from refiner.refiner_ai_specialists import analyze_specialist_engines, build_specialist_engines, specialist_engine_summaries
+from refiner.ai.outcome_events import record_verdict
+from refiner.ai.verification import (
+    Verification,
+    current_verifier,
+    run_verifier,
+    selection_check,
+    verification_summary,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -466,6 +474,7 @@ class InvocationResult:
     latency_ms: Optional[int] = None
     quality: float = 0.0
     score: float = float("-inf")
+    verification: Optional[Verification] = None
 
 
 class ProviderMetricsStore:
@@ -807,6 +816,40 @@ class ConcurrentLLMProvider(LLMProvider):
             candidate = future_map[future]
             return InvocationResult(candidate=candidate, error=exc)
 
+    def _record_selection_verdicts(
+        self,
+        check: str,
+        successful: Sequence[InvocationResult],
+        chosen: InvocationResult,
+    ) -> Dict[str, Any]:
+        """One ``select:<check>`` verdict per verified answer, chosen or not."""
+        verified = {
+            result.candidate.candidate_id: result.verification
+            for result in successful
+            if result.verification is not None
+        }
+        for result in successful:
+            if result.verification is None:
+                continue
+            record_verdict(
+                result.response,
+                check=selection_check(check),
+                verdict=result.verification.verdict,
+                detail=result.verification.detail,
+                evidence={
+                    **dict(result.verification.evidence or {}),
+                    "candidate_id": result.candidate.candidate_id,
+                    "chosen": result is chosen,
+                    "candidates": len(successful),
+                },
+            )
+        summary = verification_summary(verified)
+        summary["check"] = check
+        summary["chosen_by"] = (
+            "verifier" if chosen.verification is not None and chosen.verification.passed else "score"
+        )
+        return summary
+
     def _predict_impl(
         self,
         messages: List[Dict[str, Any]],
@@ -866,6 +909,10 @@ class ConcurrentLLMProvider(LLMProvider):
         expected_json = _expected_json(messages, system_to_send)
         results: List[InvocationResult] = []
         returned_early = False
+        # Verifier-first (R1b): with several candidates and a caller-scoped
+        # verifier, the first answer that passes wins and ends the wait.
+        scoped = current_verifier() if len(selected) > 1 else None
+        verified_pass: Optional[InvocationResult] = None
         if len(selected) == 1:
             result = self._invoke_candidate(
                 selected[0],
@@ -917,6 +964,17 @@ class ConcurrentLLMProvider(LLMProvider):
                         result = self._collect_future_result(future, future_map)
                         results.append(result)
                         self._record_action(self._candidate_result_message(result))
+                        if scoped is not None:
+                            if result.response is not None:
+                                result.verification = run_verifier(scoped[1], _response_text(result.response))
+                                if result.verification.passed and verified_pass is None:
+                                    verified_pass = result
+                                    returned_early = True
+                                    pending.clear()
+                                    break
+                            # The score's settle window does not apply: only a
+                            # verified pass, or every answer, ends the wait.
+                            continue
                         if self.early_success_enabled and self._accepts_early_success(result):
                             if self.selection_mode == "fastest":
                                 returned_early = True
@@ -977,13 +1035,22 @@ class ConcurrentLLMProvider(LLMProvider):
                 raise LLMError(str(last_error))
             raise LLMError("LLM orchestration returned no responses")
 
-        chosen = max(successful, key=lambda item: item.score)
+        chosen = verified_pass if verified_pass is not None else max(successful, key=lambda item: item.score)
+        verification_meta: Optional[Dict[str, Any]] = None
+        if scoped is not None:
+            verification_meta = self._record_selection_verdicts(scoped[0], successful, chosen)
         chosen_provider = _response_provider(chosen.response, chosen.candidate.provider_type)
         chosen_model = _response_model(chosen.response, chosen.candidate.model)
         self._record_action(
             f"AI orchestration selected {chosen.candidate.label()} for {self.workflow}:{self.role} "
             f"from {len(selected)} candidate(s); mode={self.selection_mode} "
-            f"returned_early={returned_early if len(selected) > 1 else False}."
+            f"returned_early={returned_early if len(selected) > 1 else False}"
+            + (
+                f" verified={verification_meta['passed']}/{verification_meta['verified']} pass"
+                f" chosen_by={verification_meta['chosen_by']}."
+                if verification_meta
+                else "."
+            )
         )
         raw_payload = _response_raw_payload(chosen.response)
         raw_payload["refiner_ai"] = {
@@ -994,6 +1061,7 @@ class ConcurrentLLMProvider(LLMProvider):
             "returned_early": returned_early if len(selected) > 1 else False,
             "early_success_enabled": self.early_success_enabled,
             "early_success_settle_sec": self.early_success_settle_sec,
+            "verification": verification_meta,
             "selected": chosen.candidate.summary(),
             "candidates": [
                 {
@@ -1004,6 +1072,7 @@ class ConcurrentLLMProvider(LLMProvider):
                     "status": "ok" if result.response else "error",
                     "error_class": type(result.error).__name__ if result.error else None,
                     "error": str(result.error) if result.error else None,
+                    "verdict": result.verification.verdict if result.verification else None,
                     # The child call's own id, so its llm_request and any
                     # Gail-side selection join to this outer selection.
                     "call_id": getattr(result.response, "call_id", None),

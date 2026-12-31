@@ -36,6 +36,7 @@ import requests
 
 from refiner.agentic_workflow import AgenticWorkflow, PhaseResult, ProgressTracker
 from refiner.ai.outcome_events import event_text, record_verdict
+from refiner.ai.verification import Verification, Verifier, json_object_verifier, verifier_scope
 from refiner.workflows.solver.live_evidence import planner_guard, split_blocked_failures
 from refiner.file_converter import FileConverter
 from refiner.language_detector import detect_languages
@@ -7683,14 +7684,15 @@ def _run_third_party_audit(
                 f"Skipped incompatible model override for audit provider: {model_override}."
             )
     try:
-        resp = provider.predict(
-            [{"role": "user", "content": user_prompt}],
-            system=system_prompt,
-            max_tokens=llm_max_tokens or 800,
-            temperature=min(0.2, llm_temperature),
-            timeout=llm_timeout,
-            reasoning_effort=llm_reasoning_effort,
-        )
+        with verifier_scope("audit_json", json_object_verifier(_parse_json_payload)):
+            resp = provider.predict(
+                [{"role": "user", "content": user_prompt}],
+                system=system_prompt,
+                max_tokens=llm_max_tokens or 800,
+                temperature=min(0.2, llm_temperature),
+                timeout=llm_timeout,
+                reasoning_effort=llm_reasoning_effort,
+            )
     except Exception as exc:
         actions_log.append(f"Third-party audit failed for {source.path}: {exc}")
         return None
@@ -8452,6 +8454,45 @@ def _plan_is_usable(plan_steps: List[Dict[str, object]], *, requires_code: bool,
         if not allow_run and not _plan_has_file_changes(plan_steps):
             return False, "no file changes when run_command disabled"
     return True, ""
+
+
+def _plan_answer_verifier(
+    *,
+    requires_code: bool,
+    allow_run: bool,
+    seen_fingerprints: Optional[Dict[str, int]] = None,
+) -> Verifier:
+    """The planner answer checks the solver applies after selection, run before it.
+
+    Mirrors the loop below: the answer parses, holds a plan list, is usable for
+    this source, and is not a plan already returned for it. Verification steps
+    are appended as the loop appends them, so the fingerprint is the same one.
+    """
+    seen = dict(seen_fingerprints or {})
+
+    def verify(text: str) -> Verification:
+        try:
+            raw = _parse_json_payload(text or "{}")
+        except json.JSONDecodeError as exc:
+            return Verification("fail", f"invalid JSON response: {exc}")
+        payload = _coerce_plan_payload(raw)
+        if payload is None or not isinstance(payload.get("plan"), list):
+            return Verification("fail", "missing plan list")
+        steps = [step for step in payload["plan"] if isinstance(step, dict)]
+        usable, reason = _plan_is_usable(steps, requires_code=requires_code, allow_run=allow_run)
+        if not usable:
+            return Verification("fail", reason or "plan not usable")
+        verification_steps = payload.get("verification_steps")
+        if isinstance(verification_steps, list):
+            for step in verification_steps:
+                if isinstance(step, dict) and _normalize_step_type(step.get("type")) in (None, "run_command"):
+                    steps.append(step)
+        fingerprint = plan_fingerprint(steps)
+        if seen.get(fingerprint):
+            return Verification("fail", "repeated plan", {"repeat_count": seen[fingerprint] + 1})
+        return Verification("pass", "", {"steps": len(steps)})
+
+    return verify
 
 
 def _plan_scope_issues(
@@ -13228,14 +13269,19 @@ def run_project_solver(
 
             if payload is None and local_planner_provider:
                 try:
-                    resp = local_planner_provider.predict(
-                        [{"role": "user", "content": user_prompt}],
-                        system=system_prompt,
-                        max_tokens=planner_params.get("max_tokens"),
-                        temperature=planner_params.get("temperature", llm_temperature),
-                        timeout=planner_params.get("timeout"),
-                        reasoning_effort=planner_params.get("reasoning_effort"),
-                    )
+                    with verifier_scope("solver_plan_usable", _plan_answer_verifier(
+                        requires_code=source_requires_code,
+                        allow_run=allow_run,
+                        seen_fingerprints=plan_fingerprint_counts_by_source.get(source.path),
+                    )):
+                        resp = local_planner_provider.predict(
+                            [{"role": "user", "content": user_prompt}],
+                            system=system_prompt,
+                            max_tokens=planner_params.get("max_tokens"),
+                            temperature=planner_params.get("temperature", llm_temperature),
+                            timeout=planner_params.get("timeout"),
+                            reasoning_effort=planner_params.get("reasoning_effort"),
+                        )
                     planner_answer["pending"] = resp
                     candidate = _coerce_plan_payload(_parse_json_payload(resp.text or "{}"))
                     if candidate and isinstance(candidate.get("plan"), list):
@@ -13273,14 +13319,19 @@ def run_project_solver(
                     active_planner_params = _role_params(active_planner_role)
                     if active_planner_provider is not planner_provider:
                         _record_action("Using fast planner role for routine non-code work.", source_actions_log)
-                    resp = active_planner_provider.predict(
-                        [{"role": "user", "content": user_prompt}],
-                        system=system_prompt,
-                        max_tokens=active_planner_params.get("max_tokens"),
-                        temperature=active_planner_params.get("temperature", llm_temperature),
-                        timeout=active_planner_params.get("timeout"),
-                        reasoning_effort=active_planner_params.get("reasoning_effort"),
-                    )
+                    with verifier_scope("solver_plan_usable", _plan_answer_verifier(
+                        requires_code=source_requires_code,
+                        allow_run=allow_run,
+                        seen_fingerprints=plan_fingerprint_counts_by_source.get(source.path),
+                    )):
+                        resp = active_planner_provider.predict(
+                            [{"role": "user", "content": user_prompt}],
+                            system=system_prompt,
+                            max_tokens=active_planner_params.get("max_tokens"),
+                            temperature=active_planner_params.get("temperature", llm_temperature),
+                            timeout=active_planner_params.get("timeout"),
+                            reasoning_effort=active_planner_params.get("reasoning_effort"),
+                        )
                     planner_answer["pending"] = resp
                 except (LLMError, TimeoutError) as exc:
                     message = str(exc) or exc.__class__.__name__

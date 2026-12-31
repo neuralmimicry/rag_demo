@@ -9,6 +9,7 @@ import uuid
 from typing import Any, Callable, Dict, List, Optional
 
 from refiner.ai.outcome_events import record_verdict
+from refiner.ai.verification import json_object_verifier, verifier_scope
 from refiner.llm_providers import LLMError
 
 from assistant_pipeline.cache import (
@@ -3598,16 +3599,17 @@ def _structured_project_plan(
         if max_tokens is None:
             max_tokens = structured_plan_output_budget(provider, system=plan_system, messages=plan_messages)
         stage_started = time.monotonic()
-        response = _predict_with_capacity(
-            deps,
-            provider,
-            owner=user,
-            messages=plan_messages,
-            system=plan_system,
-            temperature=payload.get("temperature", 0.2),
-            max_tokens=max_tokens,
-            reasoning_effort=reasoning_effort,
-        )
+        with verifier_scope("structured_plan_json", json_object_verifier(deps.extract_json_payload)):
+            response = _predict_with_capacity(
+                deps,
+                provider,
+                owner=user,
+                messages=plan_messages,
+                system=plan_system,
+                temperature=payload.get("temperature", 0.2),
+                max_tokens=max_tokens,
+                reasoning_effort=reasoning_effort,
+            )
         trace.record_span(
             "generate",
             stage_started,
