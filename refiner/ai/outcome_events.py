@@ -36,6 +36,8 @@ import time
 import uuid
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
+from refiner.security_utils import redact_text
+
 EVENT_SELECTION = "llm_selection"
 EVENT_VERDICT = "llm_verdict"
 EVENT_JOB_OUTCOME = "job_outcome"
@@ -80,8 +82,9 @@ def _iso_now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
-def _clip(value: Any) -> Optional[str]:
-    text = " ".join(str(value or "").split())
+def event_text(value: Any) -> Optional[str]:
+    """Free text for an event: secrets masked as in the logs, on one line, then cut."""
+    text = " ".join(redact_text(str(value or "")).split())
     if not text:
         return None
     if len(text) > _DETAIL_LIMIT:
@@ -201,7 +204,7 @@ def verdict_event(
         "check": str(check),
         "verdict": cleaned_verdict,
     }
-    clipped = _clip(detail)
+    clipped = event_text(detail)
     if clipped:
         event["detail"] = clipped
     if evidence:
@@ -323,6 +326,8 @@ def job_outcome_cause(
         return _PLANNER_CAUSES.get(str(planner_failure.get("type") or ""), "no_steps")
     if _count(summary.get("unresolved_verification_failures")) > 0:
         return "verification_unresolved"
+    if "live_evidence_required" in (summary.get("completion_blockers") or []) and not summary.get("needs_more_iterations"):
+        return "needs_live_evidence"
     if summary.get("needs_more_iterations") or _count(summary.get("incomplete_sources")) > 0:
         return "incomplete"
     return "failed_other"
@@ -351,7 +356,7 @@ def job_outcome_event(
     }
     if workflow:
         event["workflow"] = workflow
-    clipped = _clip(detail)
+    clipped = event_text(detail)
     if clipped:
         event["detail"] = clipped
     if targets:
