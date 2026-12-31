@@ -43,7 +43,7 @@ class OutputGuardResult:
 def _redact_output_text(text: str) -> Tuple[str, int]:
     if not isinstance(text, str) or not text:
         return str(text or ""), 0
-    redacted = redact_text(text)
+    redacted = redact_text(text, code=True)
     count = 0
     if redacted != text:
         count += 1
