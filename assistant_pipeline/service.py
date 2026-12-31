@@ -2777,8 +2777,8 @@ def assistant_requirements(deps: AssistantPipelineDependencies, *, user: Optiona
                         text = str(match.get("text") or "").strip()
                         if not text:
                             continue
-                        chunks.append(f"[{source}]\\n{text}")
-                    marketing_context = "\\n\\n".join(chunks)
+                        chunks.append(f"[{source}]\n{text}")
+                    marketing_context = "\n\n".join(chunks)
                 trace.record_span("marketing_context", stage_started, metadata={"match_count": len(matches or [])})
             except Exception as exc:
                 trace.record_span("marketing_context", stage_started, status="failed")
@@ -2881,18 +2881,18 @@ def assistant_requirements(deps: AssistantPipelineDependencies, *, user: Optiona
             prompt_blocks: List[str] = []
             if requirements_text:
                 if is_marketing_assistant:
-                    prompt_blocks.append(f"Assistant context:\\n{requirements_text}")
+                    prompt_blocks.append(f"Assistant context:\n{requirements_text}")
                 else:
-                    prompt_blocks.append(f"Current requirements notes:\\n{requirements_text}")
+                    prompt_blocks.append(f"Current requirements notes:\n{requirements_text}")
             if marketing_context:
-                prompt_blocks.append(f"Retrieved NeuralMimicry knowledge:\\n{marketing_context}")
+                prompt_blocks.append(f"Retrieved NeuralMimicry knowledge:\n{marketing_context}")
             if assistant_memory_context:
                 prompt_blocks.append(assistant_memory_context)
             if is_marketing_assistant:
                 prompt_blocks.append(f"User message: {prompt}")
             else:
                 prompt_blocks.append(f"User question: {prompt}")
-            chat_messages.append({"role": "user", "content": "\\n\\n".join(prompt_blocks)})
+            chat_messages.append({"role": "user", "content": "\n\n".join(prompt_blocks)})
 
         stage_started = time.monotonic()
         response = _predict_with_capacity(

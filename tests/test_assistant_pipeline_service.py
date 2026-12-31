@@ -1501,6 +1501,47 @@ def test_assistant_requirements_records_intent_route_when_routing_is_enabled() -
     assert state["trace_store"].spans[1]["metadata"]["intent_id"] == "assistant_requirements:marketing:ask"
 
 
+@pytest.mark.parametrize(
+    ("is_marketing_assistant", "expected"),
+    [
+        (
+            True,
+            "Assistant context:\nFocus on pricing.\n\n"
+            "Retrieved NeuralMimicry knowledge:\n[plans.md]\nTwo plans.\n\n[faq.md]\nMonthly billing.\n\n"
+            "User message: What does it cost?",
+        ),
+        (False, "Current requirements notes:\nFocus on pricing.\n\nUser question: What does it cost?"),
+    ],
+)
+def test_assistant_requirements_prompt_has_real_line_breaks(is_marketing_assistant: bool, expected: str) -> None:
+    provider = _FakeProvider(response=_FakeLLMResponse(text="It depends on the plan."))
+    deps, _state = _build_dependencies(
+        provider=provider,
+        is_marketing_assistant=is_marketing_assistant,
+        stt_learning_store=_FakeSttLearningStore(
+            matches=[
+                {"source": "plans.md", "text": "Two plans."},
+                {"source": "faq.md", "text": "Monthly billing."},
+            ]
+        ),
+    )
+
+    assistant_service.assistant_requirements(
+        deps,
+        user="alice",
+        payload={
+            "mode": "ask",
+            "prompt": "What does it cost?",
+            "requirements_text": "Focus on pricing.",
+            "conversation_id": "conv-line-breaks",
+        },
+    )
+
+    call = provider.calls[0]
+    rendered = call["messages"][-1]["content"] if call.get("messages") else call["prompt"]
+    assert rendered == expected
+
+
 def test_assistant_rag_mcp_combines_rag_context_tool_output_and_traces() -> None:
     provider = _FakeProvider(response=_FakeLLMResponse(text="Use the overnight sync window."))
     rag_store = _FakeRagStore()
