@@ -406,12 +406,12 @@ def _push_fixture(monkeypatch, mgr, remote_sha="remote-sha"):
 @requires_flask
 def test_push_to_a_branch_the_job_did_not_create_is_never_forced(manager, monkeypatch):
     mgr, _calls = manager
-    job = _job("user", payload={}, repo_info={"default_branch": "main", "credential_source": gp.SOURCE_JOB_SECRET})
+    job = _job("user", payload={}, repo_info={"fork_org": "alice", "default_branch": "main", "credential_source": gp.SOURCE_JOB_SECRET})
     commands = _push_fixture(monkeypatch, mgr)
     with pytest.raises(ValueError, match="force pushes are refused"):
         mgr._git_push("/tmp/x", "refiner/someone-elses", "alice-token", job)
     pushes = [c for c in commands if c[1] == "push"]
-    assert pushes == [["git", "push", "origin", "HEAD:refiner/someone-elses"]]
+    assert pushes == [["git", "push", "origin", "local-sha:refs/heads/refiner/someone-elses"]]
 
 
 @requires_flask
