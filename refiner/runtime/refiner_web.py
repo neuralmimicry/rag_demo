@@ -205,6 +205,7 @@ from refiner.refiner_central_store import (
     PostgresSessionRoomStore,
     PostgresTodoDocumentStore,
     create_central_store_from_env,
+    same_external_identity,
 )
 from refiner.refiner_settings import (
     SettingsValidationError,
@@ -1687,7 +1688,6 @@ OIDC_ADMIN_DOMAINS = _env_list_any("REFINER_OIDC_ADMIN_DOMAINS", "NM_OIDC_ADMIN_
 OIDC_ADMIN_GROUPS = _env_list_any("REFINER_OIDC_ADMIN_GROUPS", "NM_OIDC_ADMIN_GROUPS")
 OIDC_DISCOVERY_TTL = int(_env_first("REFINER_OIDC_DISCOVERY_TTL", "NM_OIDC_DISCOVERY_TTL", default="3600"))
 OIDC_JWT_LEEWAY = int(_env_first("REFINER_OIDC_JWT_LEEWAY", "NM_OIDC_JWT_LEEWAY", default="120"))
-OIDC_SKIP_JWT_VERIFY = _env_flag("REFINER_OIDC_SKIP_JWT_VERIFY", _env_flag("NM_OIDC_SKIP_JWT_VERIFY", False))
 OIDC_USE_USERINFO = _env_flag("REFINER_OIDC_USE_USERINFO", _env_flag("NM_OIDC_USE_USERINFO", False))
 OIDC_BUTTON_LABEL = _env_first("REFINER_OIDC_BUTTON_LABEL", "NM_OIDC_BUTTON_LABEL", default="Sign in with SSO")
 OIDC_REQUIRE_CONFIG = _env_flag("REFINER_OIDC_REQUIRE_CONFIG", _env_flag("NM_OIDC_REQUIRE_CONFIG", True))
@@ -1801,8 +1801,11 @@ def _read_audit_entries(limit: int = 60, actions: Optional[List[str]] = None) ->
 def _oidc_role_from_claims(claims: Dict[str, Any]) -> str:
     if not claims:
         return "user"
-    email = claims.get(OIDC_EMAIL_CLAIM) or claims.get("email")
-    if isinstance(email, str) and OIDC_ADMIN_DOMAINS:
+    # The provider's ``email_verified`` is about the standard ``email`` claim.
+    # Some providers send it as text.
+    email = claims.get("email")
+    verified = claims.get("email_verified")
+    if isinstance(email, str) and (verified is True or verified == "true") and OIDC_ADMIN_DOMAINS:
         domain = email.split("@")[-1].lower() if "@" in email else ""
         if domain and domain in {d.lower() for d in OIDC_ADMIN_DOMAINS}:
             return "admin"
@@ -2138,7 +2141,11 @@ def _now_iso() -> str:
     return dt.datetime.now(UK_TZ).strftime(UK_DATETIME_FORMAT)
 
 
-_OIDC_CACHE: Dict[str, Any] = {"ts": 0.0, "config": None, "jwks": None}
+_OIDC_CACHE: Dict[str, Any] = {"config_ts": 0.0, "jwks_ts": 0.0, "config": None, "jwks": None}
+_OIDC_JWKS_REFRESH_LOCK = threading.Lock()
+# An unknown key ID makes Refiner fetch the provider's key set again, so a key
+# rotation does not have to wait for the cache. At most once per interval.
+_OIDC_JWKS_REFRESH_INTERVAL_SEC = 60.0
 
 
 def _oidc_discovery() -> Optional[Dict[str, Any]]:
@@ -2146,7 +2153,7 @@ def _oidc_discovery() -> Optional[Dict[str, Any]]:
         return None
     now = time.time()
     cached = _OIDC_CACHE.get("config")
-    if cached and (now - float(_OIDC_CACHE.get("ts", 0.0)) < OIDC_DISCOVERY_TTL):
+    if cached and (now - float(_OIDC_CACHE.get("config_ts", 0.0)) < OIDC_DISCOVERY_TTL):
         return cached
     url = OIDC_ISSUER.rstrip("/") + "/.well-known/openid-configuration"
     resp = _http_request_with_retry("GET", url, timeout=12, retries=1)
@@ -2158,17 +2165,21 @@ def _oidc_discovery() -> Optional[Dict[str, Any]]:
     if issuer and issuer.rstrip("/") != OIDC_ISSUER.rstrip("/"):
         raise RuntimeError("OIDC issuer mismatch.")
     _OIDC_CACHE["config"] = data
-    _OIDC_CACHE["ts"] = now
+    _OIDC_CACHE["config_ts"] = now
     return data
 
 
 def _oidc_jwks() -> Optional[Dict[str, Any]]:
+    jwks = _OIDC_CACHE.get("jwks")
+    if jwks and (time.time() - float(_OIDC_CACHE.get("jwks_ts", 0.0)) < OIDC_DISCOVERY_TTL):
+        return jwks
+    return _fetch_oidc_jwks()
+
+
+def _fetch_oidc_jwks() -> Optional[Dict[str, Any]]:
     config = _oidc_discovery()
     if not config:
         return None
-    jwks = _OIDC_CACHE.get("jwks")
-    if jwks and (time.time() - float(_OIDC_CACHE.get("ts", 0.0)) < OIDC_DISCOVERY_TTL):
-        return jwks
     jwks_uri = config.get("jwks_uri")
     if not jwks_uri:
         return None
@@ -2177,9 +2188,33 @@ def _oidc_jwks() -> Optional[Dict[str, Any]]:
     data = resp.json()
     if isinstance(data, dict):
         _OIDC_CACHE["jwks"] = data
-        _OIDC_CACHE["ts"] = time.time()
+        _OIDC_CACHE["jwks_ts"] = time.time()
         return data
     return None
+
+
+def _find_jwk(jwks: Optional[Dict[str, Any]], kid: Any) -> Optional[Dict[str, Any]]:
+    keys = jwks.get("keys") if isinstance(jwks, dict) else None
+    if not isinstance(keys, list):
+        return None
+    return next((item for item in keys if isinstance(item, dict) and item.get("kid") == kid), None)
+
+
+def _refresh_jwk(kid: Any) -> Optional[Dict[str, Any]]:
+    """Look ``kid`` up in a freshly fetched key set, at most once per interval."""
+    with _OIDC_JWKS_REFRESH_LOCK:
+        # Another request may have fetched the new key while this one waited.
+        jwk = _find_jwk(_OIDC_CACHE.get("jwks"), kid)
+        last_fetch = max(
+            float(_OIDC_CACHE.get("jwks_ts", 0.0)),
+            float(_OIDC_CACHE.get("jwks_refresh_ts", 0.0)),
+        )
+        now = time.time()
+        if jwk or now - last_fetch < _OIDC_JWKS_REFRESH_INTERVAL_SEC:
+            return jwk
+        # Set before the request, so a failed fetch counts as well.
+        _OIDC_CACHE["jwks_refresh_ts"] = now
+        return _find_jwk(_fetch_oidc_jwks(), kid)
 
 
 def _b64url_decode(value: str) -> bytes:
@@ -2217,50 +2252,57 @@ def _jwk_to_public_key(jwk: Dict[str, Any]):
     return public_numbers.public_key()
 
 
+def _require_oidc_claims(payload: Dict[str, Any], *, nonce: Optional[str]) -> None:
+    """Refuse a token unless it names this issuer and audience and has not expired.
+
+    A missing claim, a claim of the wrong type and a missing setting are all
+    refused. ``nonce`` is ``None`` when the caller did not start the login here.
+    """
+    expected_issuer = OIDC_ISSUER.rstrip("/")
+    issuer = payload.get("iss")
+    if not expected_issuer or not isinstance(issuer, str) or issuer.rstrip("/") != expected_issuer:
+        raise RuntimeError("OIDC issuer mismatch.")
+    allowed_audiences = {item.strip() for item in (OIDC_CLIENT_ID, *OIDC_ALLOWED_AUDIENCES) if item and item.strip()}
+    audience = payload.get("aud")
+    audiences = audience if isinstance(audience, list) else [audience]
+    if not any(isinstance(item, str) and item in allowed_audiences for item in audiences):
+        raise RuntimeError("OIDC audience mismatch.")
+    exp = payload.get("exp")
+    if isinstance(exp, bool) or not isinstance(exp, (int, float)):
+        raise RuntimeError("OIDC token expired.")
+    # Written so that NaN, which Python's JSON parser accepts, is refused too.
+    if not (time.time() - OIDC_JWT_LEEWAY <= exp < float("inf")):
+        raise RuntimeError("OIDC token expired.")
+    subject = payload.get("sub")
+    if not isinstance(subject, str) or not subject:
+        raise RuntimeError("OIDC subject missing.")
+    if nonce is not None and (not nonce or payload.get("nonce") != nonce):
+        raise RuntimeError("OIDC nonce mismatch.")
+
+
 def _verify_jwt(token: str, *, nonce: Optional[str]) -> Dict[str, Any]:
     header, payload, signature, signing_input = _parse_jwt(token)
-    if not OIDC_SKIP_JWT_VERIFY:
-        alg = header.get("alg")
-        if alg != "RS256":
-            raise RuntimeError("Unsupported JWT algorithm.")
-        jwks = _oidc_jwks() or {}
-        keys = jwks.get("keys") if isinstance(jwks, dict) else None
-        if not isinstance(keys, list) or not keys:
-            raise RuntimeError("JWKS missing.")
-        kid = header.get("kid")
-        jwk = None
-        if kid:
-            jwk = next((k for k in keys if k.get("kid") == kid), None)
+    if header.get("alg") != "RS256":
+        raise RuntimeError("Unsupported JWT algorithm.")
+    jwks = _oidc_jwks() or {}
+    keys = jwks.get("keys") if isinstance(jwks, dict) else None
+    if not isinstance(keys, list) or not keys:
+        raise RuntimeError("JWKS missing.")
+    kid = header.get("kid")
+    if kid is None:
+        jwk = keys[0]
+    else:
+        jwk = _find_jwk(jwks, kid) or _refresh_jwk(kid)
         if not jwk:
-            jwk = keys[0]
-        public_key = _jwk_to_public_key(jwk)
-        if not public_key:
-            raise RuntimeError("Unsupported JWKS key.")
-        from cryptography.hazmat.primitives.asymmetric import padding
-        from cryptography.hazmat.primitives import hashes
+            raise RuntimeError("Unknown JWKS key.")
+    public_key = _jwk_to_public_key(jwk)
+    if not public_key:
+        raise RuntimeError("Unsupported JWKS key.")
+    from cryptography.hazmat.primitives.asymmetric import padding
+    from cryptography.hazmat.primitives import hashes
 
-        public_key.verify(signature, signing_input, padding.PKCS1v15(), hashes.SHA256())
-    now = int(time.time())
-    iss = payload.get("iss")
-    if iss and iss.rstrip("/") != OIDC_ISSUER.rstrip("/"):
-        raise RuntimeError("OIDC issuer mismatch.")
-    allowed_audiences = {OIDC_CLIENT_ID} if OIDC_CLIENT_ID else set()
-    if OIDC_ALLOWED_AUDIENCES:
-        allowed_audiences.update({aud.strip() for aud in OIDC_ALLOWED_AUDIENCES if aud and aud.strip()})
-    aud = payload.get("aud")
-    if isinstance(aud, list):
-        if allowed_audiences and not any(item in allowed_audiences for item in aud):
-            raise RuntimeError("OIDC audience mismatch.")
-    elif aud:
-        if allowed_audiences and aud not in allowed_audiences:
-            raise RuntimeError("OIDC audience mismatch.")
-    exp = payload.get("exp")
-    if exp and (now - OIDC_JWT_LEEWAY) > int(exp):
-        raise RuntimeError("OIDC token expired.")
-    if nonce:
-        token_nonce = payload.get("nonce")
-        if token_nonce and token_nonce != nonce:
-            raise RuntimeError("OIDC nonce mismatch.")
+    public_key.verify(signature, signing_input, padding.PKCS1v15(), hashes.SHA256())
+    _require_oidc_claims(payload, nonce=nonce)
     return payload
 
 
@@ -2296,7 +2338,12 @@ def _oidc_maybe_enrich_claims(
         info_data = info_resp.json()
     except Exception:
         return claims
-    if isinstance(info_data, dict):
+    # Use the answer only when it is about the person the ID token names.
+    subject = claims.get("sub")
+    if isinstance(info_data, dict) and isinstance(subject, str) and subject and info_data.get("sub") == subject:
+        if info_data.get("email", claims.get("email")) != claims.get("email"):
+            # ``email_verified`` in the ID token is about the address in the ID token.
+            claims.pop("email_verified", None)
         claims.update(info_data)
     return claims
 
@@ -2608,30 +2655,40 @@ class UserStore:
         admin_user = (os.getenv("REFINER_ADMIN_USER") or "").strip()
         admin_pass = (os.getenv("REFINER_ADMIN_PASS") or "").strip()
         admin_email = (os.getenv("REFINER_ADMIN_EMAIL") or "").strip()
-        if not admin_user or not admin_pass:
+        if not admin_user or not admin_pass or self.has_users():
             return
-        with self.lock:
-            if self.users:
-                return
-            self.users[admin_user] = {
-                "password": generate_password_hash(admin_pass),
-                "created_at": _now_iso(),
-                "role": "admin",
-            }
-            if admin_email:
-                self.users[admin_user]["email"] = admin_email
-            self._write()
+        try:
+            self.create_first_admin(admin_user, admin_pass, email=admin_email or None)
+        except ValueError as exc:
+            # Somebody else was faster.
+            if str(exc) != "setup_not_allowed":
+                raise
+
+    def _add_local_user(self, username: str, password_hash: str, role: str, email: Optional[str]) -> None:
+        self.users[username] = {
+            "password": password_hash,
+            "created_at": _now_iso(),
+            "role": role,
+        }
+        if email:
+            self.users[username]["email"] = email
+        self._write()
 
     def create_user(self, username: str, password: str, role: str = "user", email: Optional[str] = None) -> None:
+        """Create a local account. An existing account is never replaced."""
+        password_hash = generate_password_hash(password)
         with self.lock:
-            self.users[username] = {
-                "password": generate_password_hash(password),
-                "created_at": _now_iso(),
-                "role": role,
-            }
-            if email:
-                self.users[username]["email"] = email
-            self._write()
+            if username in self.users:
+                raise ValueError("user_exists")
+            self._add_local_user(username, password_hash, role, email)
+
+    def create_first_admin(self, username: str, password: str, email: Optional[str] = None) -> None:
+        """Create the administrator of an empty installation, once."""
+        password_hash = generate_password_hash(password)
+        with self.lock:
+            if self.users:
+                raise ValueError("setup_not_allowed")
+            self._add_local_user(username, password_hash, "admin", email)
 
     def upsert_external_user(
         self,
@@ -2640,17 +2697,25 @@ class UserStore:
         role: str = "user",
         email: Optional[str] = None,
         provider: str = "oidc",
+        issuer: Optional[str] = None,
         subject: Optional[str] = None,
     ) -> None:
+        """Create the account, or update it if it already is this external identity."""
+        if not (provider and issuer and subject):
+            raise ValueError("external_identity_incomplete")
         with self.lock:
+            if username in self.users and not same_external_identity(
+                self.users[username], provider=provider, issuer=issuer, subject=subject
+            ):
+                raise ValueError("external_identity_conflict")
             entry = self.users.get(username, {})
             if "created_at" not in entry:
                 entry["created_at"] = _now_iso()
             entry["role"] = role
             entry["external"] = True
             entry["provider"] = provider
-            if subject:
-                entry["subject"] = subject
+            entry["issuer"] = issuer
+            entry["subject"] = subject
             if email:
                 entry["email"] = email
             self.users[username] = entry
@@ -9267,6 +9332,28 @@ if CENTRAL_STORE is not None:
     CENTRAL_STORE.bootstrap_from_env((os.getenv("REFINER_ADMIN_USER") or "").strip())
 
 
+def _create_account(username: str, password: str, *, email: str) -> bool:
+    """Create a normal local account; ``False`` when the name is taken."""
+    try:
+        user_store.create_user(username, password, role="user", email=email or None)
+    except ValueError as exc:
+        if str(exc) != "user_exists":
+            raise
+        return False
+    return True
+
+
+def _create_first_admin(username: str, password: str, *, email: str) -> bool:
+    """Create the first administrator; ``False`` when there already are accounts."""
+    try:
+        user_store.create_first_admin(username, password, email=email or None)
+    except ValueError as exc:
+        if str(exc) != "setup_not_allowed":
+            raise
+        return False
+    return True
+
+
 def _rehydrate_job_manager_from_disk() -> None:
     """Best-effort startup pass to ensure persisted jobs are visible in memory."""
     before = len(manager.jobs)
@@ -14684,10 +14771,9 @@ def register() -> Response:
             error = f"Password must be at least {PASSWORD_MIN_LEN} characters."
         elif confirm and password != confirm:
             error = "Passwords do not match."
-        elif user_store.get_user(username):
+        elif not _create_account(username, password, email=email):
             error = "That username is already in use."
         else:
-            user_store.create_user(username, password, role="user", email=email)
             session["user"] = username
             session.pop("login_next", None)
             _record_identity_event(
@@ -14749,18 +14835,21 @@ def oidc_login() -> Response:
     session["oidc_nonce"] = nonce
     session["oidc_code_verifier"] = code_verifier
     session["oidc_started_at"] = _now_iso()
-    params = {
-        "response_type": "code",
-        "client_id": OIDC_CLIENT_ID,
-        "redirect_uri": _oidc_redirect_uri(),
-        "scope": OIDC_SCOPE,
-        "state": state,
-        "nonce": nonce,
-        "code_challenge": code_challenge,
-        "code_challenge_method": "S256",
-    }
-    extra_params = _parse_kv_params(os.getenv("REFINER_OIDC_EXTRA_PARAMS", ""))
-    params.update(extra_params)
+    # The configured extras come first, so they cannot replace a value the
+    # callback checks.
+    params = _parse_kv_params(os.getenv("REFINER_OIDC_EXTRA_PARAMS", ""))
+    params.update(
+        {
+            "response_type": "code",
+            "client_id": OIDC_CLIENT_ID,
+            "redirect_uri": _oidc_redirect_uri(),
+            "scope": OIDC_SCOPE,
+            "state": state,
+            "nonce": nonce,
+            "code_challenge": code_challenge,
+            "code_challenge_method": "S256",
+        }
+    )
     return redirect(auth_endpoint + "?" + urlencode(params), code=302)
 
 
@@ -14821,7 +14910,7 @@ def oidc_callback() -> Response:
         _audit_event("oidc_callback", actor=None, status="failed", details={"error": "id_token_missing"})
         return redirect(url_for("login"))
     try:
-        claims = _verify_jwt(id_token, nonce=session.get("oidc_nonce"))
+        claims = _verify_jwt(id_token, nonce=str(session.get("oidc_nonce") or ""))
     except Exception as exc:
         _audit_event("oidc_callback", actor=None, status="failed", details={"error": str(exc)})
         return redirect(url_for("login"))
@@ -14833,7 +14922,20 @@ def oidc_callback() -> Response:
     email = claims.get(OIDC_EMAIL_CLAIM) if isinstance(claims.get(OIDC_EMAIL_CLAIM), str) else None
     role = _oidc_role_from_claims(claims)
     subject = claims.get("sub") if isinstance(claims.get("sub"), str) else None
-    user_store.upsert_external_user(username, role=role, email=email, provider="oidc", subject=subject)
+    try:
+        user_store.upsert_external_user(
+            username,
+            role=role,
+            email=email,
+            provider="oidc",
+            issuer=OIDC_ISSUER.rstrip("/"),
+            subject=subject,
+        )
+    except ValueError as exc:
+        if str(exc) != "external_identity_conflict":
+            raise
+        _audit_event("oidc_callback", actor=None, status="failed", details={"error": str(exc), "username": username})
+        return redirect(url_for("login"))
     session["user"] = username
     _record_identity_event(
         username,
@@ -14935,7 +15037,20 @@ def api_oidc_exchange() -> Response:
     email = claims.get(OIDC_EMAIL_CLAIM) if isinstance(claims.get(OIDC_EMAIL_CLAIM), str) else None
     role = _oidc_role_from_claims(claims)
     subject = claims.get("sub") if isinstance(claims.get("sub"), str) else None
-    user_store.upsert_external_user(username, role=role, email=email, provider="oidc", subject=subject)
+    try:
+        user_store.upsert_external_user(
+            username,
+            role=role,
+            email=email,
+            provider="oidc",
+            issuer=OIDC_ISSUER.rstrip("/"),
+            subject=subject,
+        )
+    except ValueError as exc:
+        if str(exc) != "external_identity_conflict":
+            raise
+        _audit_event("oidc_exchange", actor=None, status="failed", details={"error": str(exc), "username": username})
+        return jsonify({"error": "account_conflict"}), 409
     session["user"] = username
     _record_identity_event(
         username,
@@ -15103,7 +15218,8 @@ def api_setup() -> Response:
         return jsonify({"error": "password_mismatch", "details": "Passwords do not match."}), 400
     if email and not EMAIL_RE.match(email):
         return jsonify({"error": "invalid_email", "details": "Enter a valid email address."}), 400
-    user_store.create_user(username, password, role="admin", email=email or None)
+    if not _create_first_admin(username, password, email=email):
+        return jsonify({"error": "setup_not_allowed"}), 409
     session["user"] = username
     session.pop("login_next", None)
     _record_identity_event(
@@ -15167,9 +15283,8 @@ def api_register() -> Response:
         ), 400
     if confirm and password != confirm:
         return jsonify({"error": "password_mismatch", "details": "Passwords do not match."}), 400
-    if user_store.get_user(username):
+    if not _create_account(username, password, email=email):
         return jsonify({"error": "user_exists", "details": "That username is already in use."}), 409
-    user_store.create_user(username, password, role="user", email=email)
     session["user"] = username
     session.pop("login_next", None)
     _record_identity_event(
@@ -16835,8 +16950,9 @@ def setup() -> Response:
             error = f"Password must be at least {PASSWORD_MIN_LEN} characters."
         elif password != confirm:
             error = "Passwords do not match."
+        elif not _create_first_admin(username, password, email=email):
+            return redirect(url_for("login", next=next_path))
         else:
-            user_store.create_user(username, password, role="admin", email=email or None)
             session["user"] = username
             _record_identity_event(
                 username,

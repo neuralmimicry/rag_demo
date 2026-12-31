@@ -1280,18 +1280,24 @@ Refiner can use an OIDC provider for SSO. Configure via environment variables:
 7. Optional role mapping:
 8. `REFINER_OIDC_ADMIN_DOMAINS=example.com`
 9. `REFINER_OIDC_ADMIN_GROUPS=admins,security`
-10. JWT leeway and verification (avoid disabling in production):
+10. JWT leeway in seconds:
 11. `REFINER_OIDC_JWT_LEEWAY=120`
-12. `REFINER_OIDC_SKIP_JWT_VERIFY=0`
-13. Client auth mode: `REFINER_OIDC_CLIENT_AUTH=basic` (or `post` if your provider requires it)
-14. SPA exchange support (commercial frontend):
-15. `REFINER_OIDC_EXCHANGE_ENABLED=1` to allow `POST /api/oidc/exchange`.
-16. `/api/oidc/exchange` accepts either `id_token`/`access_token` or a PKCE `code` + `code_verifier` for server-side token exchange.
-17. `REFINER_OIDC_ALLOWED_REDIRECT_URIS=https://your-frontend/oidc/callback` to allow the SPA redirect URI.
-18. `REFINER_OIDC_ALLOWED_AUDIENCES=spa-client-id` if the SPA uses a different client ID.
+12. Client auth mode: `REFINER_OIDC_CLIENT_AUTH=basic` (or `post` if your provider requires it)
+13. SPA exchange support (commercial frontend):
+14. `REFINER_OIDC_EXCHANGE_ENABLED=1` to allow `POST /api/oidc/exchange`.
+15. `/api/oidc/exchange` accepts either `id_token`/`access_token` or a PKCE `code` + `code_verifier` for server-side token exchange.
+16. `REFINER_OIDC_ALLOWED_REDIRECT_URIS=https://your-frontend/oidc/callback` to allow the SPA redirect URI.
+17. `REFINER_OIDC_ALLOWED_AUDIENCES=spa-client-id` if the SPA uses a different client ID.
+
+Every ID token must carry `iss`, `aud`, `exp` and `sub`. `iss` must equal the issuer, and `aud` must contain the client ID or an allowed audience. A browser sign-in also needs the `nonce` that Refiner sent. The signature is always checked.
+
+The first OIDC sign-in creates the account. From then on the account belongs to the issuer and subject it was created with. A sign-in with the same name and any other identity changes nothing: the API answers 409 `account_conflict`, the browser returns to the login page, and the audit log gets an entry.
+
+`REFINER_OIDC_ADMIN_DOMAINS` applies to the `email` claim, and only when the provider also sends `email_verified`. For a provider that does not send it, use `REFINER_OIDC_ADMIN_GROUPS`.
+
 Compatibility aliases:
 - `NM_AUTH_MODE` and `NM_OIDC_*` are also accepted to align SSO configuration across NeuralMimicry services.
-19. Cross-site login: set `REFINER_CORS_ORIGINS=https://your-frontend` and `REFINER_COOKIE_SAMESITE=None` with `REFINER_SECURE_COOKIES=1`.
+18. Cross-site login: set `REFINER_CORS_ORIGINS=https://your-frontend` and `REFINER_COOKIE_SAMESITE=None` with `REFINER_SECURE_COOKIES=1`.
 
 Optional filters (config.json)
 1. `skills_catalog.allow_categories`: Only load skills from these categories.

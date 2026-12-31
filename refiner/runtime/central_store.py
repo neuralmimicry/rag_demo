@@ -235,6 +235,11 @@ SCHEMA_STATEMENTS: Sequence[str] = (
     CREATE INDEX IF NOT EXISTS nm_session_rooms_job_updated_idx
         ON nm_session_rooms (job_id, updated_at DESC)
     """,
+    # A subject is unique only within its issuer, so the two are kept together.
+    """
+    ALTER TABLE nm_users
+        ADD COLUMN IF NOT EXISTS issuer TEXT
+    """,
 ) + ASSISTANT_SCHEMA_STATEMENTS + RAG_SCHEMA_STATEMENTS
 
 
@@ -446,6 +451,23 @@ class PostgresCentralStore:
             )
 
 
+def same_external_identity(
+    entry: Optional[Dict[str, Any]],
+    *,
+    provider: str,
+    issuer: Optional[str],
+    subject: Optional[str],
+) -> bool:
+    """Whether a stored account is the external identity a sign-in names.
+
+    All three values must be stored and must match exactly.
+    """
+    if not isinstance(entry, dict) or entry.get("external") is not True:
+        return False
+    wanted = {"provider": provider, "issuer": issuer, "subject": subject}
+    return all(isinstance(value, str) and value and entry.get(key) == value for key, value in wanted.items())
+
+
 class PostgresUserStore:
     def __init__(self, store: PostgresCentralStore):
         self.store = store
@@ -489,40 +511,60 @@ class PostgresUserStore:
             return
         if self.has_users():
             return
-        self.create_user(admin_user, admin_pass, role="admin", email=admin_email)
+        try:
+            self.create_first_admin(admin_user, admin_pass, email=admin_email)
+        except ValueError as exc:
+            # Another instance was faster.
+            if str(exc) != "setup_not_allowed":
+                raise
+
+    @staticmethod
+    def _insert_local_user(conn: Any, username: str, password_hash: str, role: str, email: Optional[str]) -> None:
+        created = conn.execute(
+            """
+            INSERT INTO nm_users (
+                username,
+                password_hash,
+                role,
+                email,
+                external,
+                provider,
+                subject,
+                created_at,
+                updated_at,
+                metadata
+            ) VALUES (%s, %s, %s, %s, FALSE, NULL, NULL, NOW(), NOW(), '{}'::jsonb)
+            ON CONFLICT (username) DO NOTHING
+            RETURNING username
+            """,
+            (username, password_hash, role, email),
+        ).fetchone()
+        if not created:
+            raise ValueError("user_exists")
 
     def create_user(self, username: str, password: str, role: str = "user", email: Optional[str] = None) -> None:
+        """Create a local account. An existing account is never replaced."""
         username = str(username or "").strip()
         if not username:
             raise ValueError("username is required")
         password_hash = generate_password_hash(password)
         with self.store.pool.connection() as conn:
             with conn.transaction():
-                conn.execute(
-                    """
-                    INSERT INTO nm_users (
-                        username,
-                        password_hash,
-                        role,
-                        email,
-                        external,
-                        provider,
-                        subject,
-                        created_at,
-                        updated_at,
-                        metadata
-                    ) VALUES (%s, %s, %s, %s, FALSE, NULL, NULL, NOW(), NOW(), '{}'::jsonb)
-                    ON CONFLICT (username) DO UPDATE
-                    SET password_hash = EXCLUDED.password_hash,
-                        role = EXCLUDED.role,
-                        email = COALESCE(EXCLUDED.email, nm_users.email),
-                        external = FALSE,
-                        provider = NULL,
-                        subject = NULL,
-                        updated_at = NOW()
-                    """,
-                    (username, password_hash, role or "user", email),
-                )
+                self._insert_local_user(conn, username, password_hash, role or "user", email)
+
+    def create_first_admin(self, username: str, password: str, email: Optional[str] = None) -> None:
+        """Create the administrator of an empty installation, once."""
+        username = str(username or "").strip()
+        if not username:
+            raise ValueError("username is required")
+        password_hash = generate_password_hash(password)
+        with self.store.pool.connection() as conn:
+            with conn.transaction():
+                # Nobody else can add an account between the check and the insert.
+                conn.execute("LOCK TABLE nm_users IN SHARE ROW EXCLUSIVE MODE")
+                if conn.execute("SELECT 1 AS found FROM nm_users LIMIT 1").fetchone():
+                    raise ValueError("setup_not_allowed")
+                self._insert_local_user(conn, username, password_hash, "admin", email)
 
     def upsert_external_user(
         self,
@@ -531,14 +573,18 @@ class PostgresUserStore:
         role: str = "user",
         email: Optional[str] = None,
         provider: str = "oidc",
+        issuer: Optional[str] = None,
         subject: Optional[str] = None,
     ) -> None:
+        """Create the account, or update it if it already is this external identity."""
         username = str(username or "").strip()
         if not username:
             return
+        if not (provider and issuer and subject):
+            raise ValueError("external_identity_incomplete")
         with self.store.pool.connection() as conn:
             with conn.transaction():
-                conn.execute(
+                created = conn.execute(
                     """
                     INSERT INTO nm_users (
                         username,
@@ -547,20 +593,40 @@ class PostgresUserStore:
                         email,
                         external,
                         provider,
+                        issuer,
                         subject,
                         created_at,
                         updated_at,
                         metadata
-                    ) VALUES (%s, NULL, %s, %s, TRUE, %s, %s, NOW(), NOW(), '{}'::jsonb)
-                    ON CONFLICT (username) DO UPDATE
-                    SET role = EXCLUDED.role,
-                        email = COALESCE(EXCLUDED.email, nm_users.email),
-                        external = TRUE,
-                        provider = COALESCE(EXCLUDED.provider, nm_users.provider),
-                        subject = COALESCE(EXCLUDED.subject, nm_users.subject),
-                        updated_at = NOW()
+                    ) VALUES (%s, NULL, %s, %s, TRUE, %s, %s, %s, NOW(), NOW(), '{}'::jsonb)
+                    ON CONFLICT (username) DO NOTHING
+                    RETURNING username
                     """,
-                    (username, role or "user", email, provider or None, subject),
+                    (username, role or "user", email, provider, issuer, subject),
+                ).fetchone()
+                if created:
+                    return
+                # The row stays locked until the update is committed.
+                existing = conn.execute(
+                    """
+                    SELECT external, provider, issuer, subject
+                    FROM nm_users
+                    WHERE username = %s
+                    FOR UPDATE
+                    """,
+                    (username,),
+                ).fetchone()
+                if not same_external_identity(existing, provider=provider, issuer=issuer, subject=subject):
+                    raise ValueError("external_identity_conflict")
+                conn.execute(
+                    """
+                    UPDATE nm_users
+                    SET role = %s,
+                        email = COALESCE(%s, email),
+                        updated_at = NOW()
+                    WHERE username = %s
+                    """,
+                    (role or "user", email, username),
                 )
 
     def set_email(self, username: str, email: Optional[str]) -> bool:
