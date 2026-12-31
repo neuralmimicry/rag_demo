@@ -12,6 +12,10 @@ set -euo pipefail
 [[ "$5" == "$CONDUCTOR_PODMAN_ROOT/runroot" && ${#5} -le 50 ]]
 [[ "$XDG_RUNTIME_DIR" == "$CONDUCTOR_PODMAN_ROOT/runtime" ]]
 [[ "$CONTAINERS_STORAGE_CONF" == "$CONDUCTOR_PODMAN_ROOT/storage.conf" ]]
+# Every call, the reset included, uses the network folder of this root only.
+[[ "$CONTAINERS_CONF_OVERRIDE" == "$CONDUCTOR_PODMAN_ROOT/containers.conf" ]]
+grep -qxF "network_config_dir = \"$CONDUCTOR_PODMAN_ROOT/networks\"" "$CONTAINERS_CONF_OVERRIDE"
+[[ "$(stat -c %a "$CONDUCTOR_PODMAN_ROOT/networks")" == 700 ]]
 case "$6" in
   info) printf '%s\n' "$5" ;;
   system) [[ "$7" == reset && "$8" == --force ]] ;;
