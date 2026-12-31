@@ -472,6 +472,7 @@ def _write_rag_context(
     rag_root = paths.own(output_dir, "rag")
     _safe_mkdir(rag_root)
     context_path = paths.resolve(context_file, base=output_dir) or paths.own(rag_root, f"{stage_name}_context.md")
+    _safe_mkdir(os.path.dirname(context_path))
     meta_path = paths.own(rag_root, f"{stage_name}_matches.json")
     with open(context_path, "w", encoding="utf-8") as handle:
         handle.write(context.strip() + "\n")

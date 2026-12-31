@@ -118,7 +118,7 @@
       "kind": "canary",
       "rag": {
         "query": "canary deployment runbook checklist",
-        "context_file": "delivery_pipeline_output/rag/canary_context.md"
+        "context_file": "rag/canary_context.md"
       },
       "mcp_calls": [
         {
@@ -154,7 +154,7 @@
       "kind": "deploy",
       "rag": {
         "query": "deployment runbook and release checklist",
-        "context_file": "delivery_pipeline_output/rag/deploy_context.md"
+        "context_file": "rag/deploy_context.md"
       },
       "mcp_calls": [
         {
