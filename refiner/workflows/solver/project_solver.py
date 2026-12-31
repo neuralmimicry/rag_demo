@@ -362,6 +362,8 @@ LOCAL_INTENT_RULES = [
             "needs_more_iterations",
         ),
         "exclude": ("production deployment", "database migration"),
+        # The plan extends a test of this repository.
+        "required_files": ("refiner/workflows/solver/project_solver.py",),
     },
     {
         # Small dependency-free browser exercises are common playground
@@ -5668,6 +5670,8 @@ def _classify_local_intent(source: RequirementSource, project_root: str) -> Dict
         if any(ex in lowered for ex in rule.get("exclude") or []):
             continue
         if not all(re.search(rf"\b(?:{'|'.join(words)})s?\b", lowered) for words in rule.get("required_words") or []):
+            continue
+        if not all(os.path.isfile(os.path.join(project_root, name)) for name in rule.get("required_files") or []):
             continue
         score = float(len(matches))
         if score > best_score:

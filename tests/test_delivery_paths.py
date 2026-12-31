@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+from pathlib import Path
 
 import pytest
 
@@ -249,6 +250,39 @@ def test_the_report_and_the_context_files_do_not_follow_links_that_lead_out(run,
     assert context == str(output / "solver_context_2" / "test_failure_context.md")
     assert issues == str(output / "security_issues_2.jsonl")
     assert _contents(elsewhere) == KEPT
+
+
+@pytest.mark.parametrize(
+    "context_file, written",
+    [("notes/new/context.md", "notes/new/context.md"), ("../../elsewhere/new/context.md", "rag/test_context.md")],
+)
+def test_the_folder_of_a_context_file_is_created_in_the_project_only(run, project, elsewhere, context_file, written):
+    stage = {"name": "test", "commands": [], "rag": {"query": "demo", "context_file": context_file}}
+
+    report = run({"rag": {"enabled": True}, "stages": [stage]}, allow_run=True)
+
+    context_path = project / "delivery_pipeline_output" / written
+    assert report["stages"][0]["rag"]["context_path"] == str(context_path)
+    assert context_path.is_file()
+    assert [path.name for path in elsewhere.iterdir()] == ["keep.txt"]
+
+
+def test_our_own_config_writes_each_context_file_where_it_is_announced(project):
+    config = json.loads((Path(__file__).resolve().parents[1] / "delivery_pipeline.json").read_text(encoding="utf-8"))
+    output = str(project / config["output_dir"])
+    written, announced = {}, {}
+    for stage in config["stages"]:
+        context_file = (stage.get("rag") or {}).get("context_file")
+        if context_file:
+            written[stage["name"]] = ConfigPaths(str(project)).resolve(context_file, base=output)
+        for call in stage.get("mcp_calls") or []:
+            notes_path = (call.get("arguments") or {}).get("notes_path")
+            if notes_path:
+                announced[stage["name"]] = pipeline._render_template(notes_path, {"output_dir": output})
+
+    assert written and announced
+    assert {os.path.dirname(path) for path in written.values()} == {os.path.join(output, "rag")}
+    assert announced == {name: written.get(name) for name in announced}
 
 
 # --- the workspace of a stage ----------------------------------------------

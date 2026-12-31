@@ -1,3 +1,5 @@
+import pytest
+
 from refiner import project_solver
 
 
@@ -53,7 +55,12 @@ def test_plan_scope_allows_project_and_solver_workspace_paths(tmp_path):
     ) == []
 
 
-def test_repository_delivery_recovery_plan_is_actionable_and_traceable(tmp_path):
+@pytest.mark.parametrize("own_repository", [True, False])
+def test_repository_delivery_recovery_plan_is_actionable_and_traceable(tmp_path, own_repository):
+    if own_repository:
+        solver = tmp_path / "refiner" / "workflows" / "solver" / "project_solver.py"
+        solver.parent.mkdir(parents=True)
+        solver.write_text("", encoding="utf-8")
     source = project_solver.RequirementSource(
         path="requirements.md",
         requirements_text=(
@@ -78,6 +85,11 @@ def test_repository_delivery_recovery_plan_is_actionable_and_traceable(tmp_path)
         all_requirement_ids={"REQ-001", "GLOBAL-REQ-001"},
     )
 
+    if not own_repository:
+        # The plan extends a test of this repository, so no other project gets it.
+        assert intent["intent"] != "repository_delivery_regression"
+        assert all(step["type"] != "append_file" for step in (plan or {}).get("plan") or [])
+        return
     assert intent["intent"] == "repository_delivery_regression"
     assert plan and plan["plan"]
     assert plan["plan"][0]["type"] == "append_file"
