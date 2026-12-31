@@ -16,6 +16,7 @@ import subprocess
 import time
 
 from refiner.runtime.git_safety import run_git
+from refiner.workflows.project_files import ConfigPaths
 
 
 DEFAULT_PROVIDER = "github"
@@ -286,6 +287,7 @@ def run_vcs_workflow(
     version: str,
     allow_run: bool,
     approvals_dir: Optional[str] = None,
+    paths: Optional[ConfigPaths] = None,
 ) -> VcsResult:
     cfg = config or {}
     enabled = bool(cfg.get("enabled", False))
@@ -308,19 +310,11 @@ def run_vcs_workflow(
     block_on_failure = bool(cfg.get("block_on_failure", True))
     requires_approval = bool(cfg.get("requires_approval", False))
 
-    approval_file = cfg.get("approval_file")
-    approval_path = None
+    approval_present, approval_path = True, None
     if requires_approval:
-        if approval_file:
-            approval_path = approval_file
-            if not os.path.isabs(approval_path):
-                approval_path = os.path.join(project_root, approval_path)
-        elif approvals_dir:
-            approval_path = os.path.join(approvals_dir, "vcs.ok")
-
-    approval_present = True
-    if requires_approval and approval_path:
-        approval_present = os.path.exists(approval_path)
+        approval_present, approval_path = (paths or ConfigPaths(project_root)).approval(
+            cfg.get("approval_file"), approvals_dir or project_root, "vcs.ok"
+        )
 
     current_branch = _current_branch(project_root)
     status_porcelain = _status_porcelain(project_root)
