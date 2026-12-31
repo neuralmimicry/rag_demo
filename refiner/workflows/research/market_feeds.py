@@ -99,8 +99,12 @@ DOCUMENT_LAYOUT = 2
 
 TITLE_MAX_CHARS = 300
 SUMMARY_MAX_CHARS = feed_guard.LONGEST_FIELD_CHARS
+LINK_MAX_CHARS = 1024
 
 _WHITESPACE_RE = re.compile(r"\s+")
+# The characters of RFC 3986 without square brackets.
+_LINK_RE = re.compile(r"https?://[A-Za-z0-9\-._~:/?#@!$&'()*+,;=%]+")
+_LINK_SEPARATOR_RE = re.compile(r"[^A-Za-z0-9]+")
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 # Feed text ends up inside an LLM prompt. Items that read like instructions to
 # a model are dropped rather than passed on. ``feed_guard`` neutralises and flags
@@ -393,6 +397,23 @@ def _visible_text(raw: Any, *, limit: int) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _safe_link(raw: Any) -> str:
+    """The item's link, or nothing. It becomes part of the stored text, so it must
+    be a plain web address, and its words must pass the same rules as a title."""
+
+    raw = str(raw or "").strip()
+    if len(raw) > LINK_MAX_CHARS:
+        return ""
+    link = _clean_text(raw, limit=LINK_MAX_CHARS)
+    if not _LINK_RE.fullmatch(link):
+        return ""
+    plain = urllib.parse.unquote(link)
+    for text in (plain, _LINK_SEPARATOR_RE.sub(" ", plain)):
+        if feed_guard.inspect(text)[1] or _looks_like_injection(text):
+            return ""
+    return link
+
+
 def _parse_xml(payload: bytes) -> ET.Element:
     head = payload[:4096].lower()
     # Entity declarations are the only way XML expands itself; no feed we use
@@ -463,9 +484,7 @@ def parse_feed_items(feed: FeedSpec, payload: bytes, held: Optional[List[HeldIte
         title, summary, flags = guard_fields(raw_title, raw_summary)
         if not title:
             continue
-        link = _clean_text(raw_link, limit=1024)
-        if link and not link.startswith(("https://", "http://")):
-            link = ""
+        link = _safe_link(raw_link)
         if _looks_like_injection(title, summary):
             logger.warning("research feeds: dropped an instruction-like item from %s", feed.feed_id)
             continue
