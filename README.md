@@ -814,6 +814,7 @@ flowchart TD
 - Trigger: `--delivery --project <PATH>`.
 - Config: `delivery_pipeline.json` by default (override with `--delivery-config`, or use `--delivery-config default` to force the bundled config).
 - Safety: commands only execute when `--delivery-run` is supplied; otherwise the pipeline is a dry-run plan.
+- Paths: the folders and files that a config names lie in the project, with links resolved; otherwise the default is used and one line is logged. A config that is given from outside the project on the command line may also name absolute paths elsewhere. A stage name is a single folder name.
 - Approvals: create `delivery_pipeline_output/approvals/<stage>.ok` (or set `approval_file` per stage) to unblock gated stages.
 - Optional solver integration: `--delivery-project-solution` overlays the solver workspace and records completion status in the report.
 - Override: use `--delivery-allow-unfinished` to permit deploy stages on incomplete code for interim validation.
@@ -1361,6 +1362,7 @@ Inputs
 - Skips virtual environments and third-party package directories (even if the venv has a non-standard name).
 - Ignores edits inside virtualenvs or site-packages directories when applying plans.
 - If requirements do not specify an output location, the solver creates `project_solver_output` and instructs the LLM to place new environments or generated code there.
+- A folder that the requirements name is used if it exists in the project, with links resolved.
 - If `--project-output-dir` is supplied, that directory is used instead (absolute paths are allowed).
 - When a solver workspace is active, new files are written there by default unless the file already exists in the project or requirements explicitly specify otherwise.
 - Code changes must be robust, secure, resilient, modular, and scalable, with inline documentation for non-obvious logic.

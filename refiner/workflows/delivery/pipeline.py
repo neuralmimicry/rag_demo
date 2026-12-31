@@ -34,7 +34,14 @@ from refiner.language_detector import detect_languages
 from refiner.repo_context import RepoIndex
 from refiner.repo_context import DEFAULT_IGNORED_DIRS
 from refiner.runtime.git_safety import run_git
-from refiner.workflows.project_files import resolve_project_dir
+from refiner.workflows.project_files import (
+    ConfigPaths,
+    is_single_name,
+    is_within,
+    path_without_links,
+    resolve_project_dir,
+    resolve_project_file,
+)
 from refiner.workflows.solver.sandbox import build_command_env, run_bounded
 from refiner.runtime.env import in_refiner_job, job_user_secret, normalize_endpoint
 
@@ -107,6 +114,8 @@ def _normalise_stage(entry: Dict[str, Any]) -> PipelineStage:
     name = str(entry.get("name") or "").strip()
     if not name:
         raise ValueError("Pipeline stage missing name")
+    if not is_single_name(name):
+        raise ValueError(f"Pipeline stage name must be a single folder name: {name!r}")
     return PipelineStage(
         name=name,
         description=str(entry.get("description") or "").strip(),
@@ -177,7 +186,7 @@ def _resolve_path(root: str, value: Optional[str]) -> Optional[str]:
 
 def _safe_version(value: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", value).strip("-")
-    return cleaned or "unknown"
+    return cleaned if is_single_name(cleaned) else "unknown"
 
 
 def _git_version(project_root: str) -> Optional[str]:
@@ -221,7 +230,7 @@ def _write_version_file(
     version: str,
     *,
     versioning: Dict[str, Any],
-    project_root: str,
+    paths: ConfigPaths,
     output_dir: str,
 ) -> Optional[str]:
     if not versioning.get("write_file"):
@@ -230,8 +239,8 @@ def _write_version_file(
     if not file_path:
         return None
     location = str(versioning.get("location") or "output").strip().lower()
-    base = project_root if location == "project" else output_dir
-    target = _resolve_path(base, str(file_path))
+    base = paths.project_root if location == "project" else output_dir
+    target = paths.resolve(file_path, base=base)
     if not target:
         return None
     _safe_mkdir(os.path.dirname(target))
@@ -263,8 +272,59 @@ def _build_ignore(project_root: str, output_dir: str, extra_ignored: List[str]):
     return _ignore
 
 
-def _copy_tree(src: str, dest: str, ignore) -> None:
-    shutil.copytree(src, dest, ignore=ignore, dirs_exist_ok=True)
+def _drop_link_that_leads_out(path: str, roots: Tuple[str, ...]) -> None:
+    """Remove a link at the place of a file that is about to be written."""
+
+    if os.path.islink(path) and resolve_project_file(roots[0], path, extra_roots=roots[1:], log=False) is None:
+        os.unlink(path)
+
+
+def _leads_back(path: str, src: str, real_dest: str, own: List[str]) -> bool:
+    """Whether copying the folder ``path`` would copy a copy, or never end.
+
+    That is an own folder of the pipeline, the part of it that leads to the
+    destination, or a link to a folder that the copy is already in.
+    """
+
+    if not os.path.isdir(path):
+        return False
+    real = os.path.realpath(path)
+    if real in own:
+        return True
+    if (is_within(real, real_dest) or is_within(real_dest, real)) and any(is_within(folder, real) for folder in own):
+        return True
+    parent = path
+    while os.path.islink(path) and parent != src:
+        parent = os.path.dirname(parent)
+        if os.path.realpath(parent) == real:
+            return True
+    return False
+
+
+def _copy_tree(src: str, dest: str, ignore=None, *, project_root: str, own: Tuple[str, ...]) -> None:
+    """Copy a folder over ``dest`` without writing through links that lead out.
+
+    ``own`` are the folders that the pipeline fills. They are not copied, also
+    not through a link, so a copy never contains itself.
+    """
+
+    src = os.path.normpath(src)
+    real_dest = os.path.realpath(dest)
+    own_folders = [os.path.realpath(folder) for folder in own]
+
+    def _ignore(dirpath: str, entries: List[str]) -> List[str]:
+        left_out = set(ignore(dirpath, entries)) if ignore else set()
+        target = os.path.normpath(os.path.join(dest, os.path.relpath(dirpath, src)))
+        for entry in entries:
+            if entry in left_out:
+                continue
+            if _leads_back(os.path.join(dirpath, entry), src, real_dest, own_folders):
+                left_out.add(entry)
+            else:
+                _drop_link_that_leads_out(os.path.join(target, entry), (dest, project_root))
+        return list(left_out)
+
+    shutil.copytree(src, dest, ignore=_ignore, dirs_exist_ok=True)
 
 
 def _trim_output(text: str, limit: int = 4000) -> str:
@@ -411,6 +471,7 @@ def _build_rag_index(
 
 def _write_rag_context(
     *,
+    paths: ConfigPaths,
     output_dir: str,
     stage_name: str,
     query: str,
@@ -418,15 +479,10 @@ def _write_rag_context(
     context: str,
     context_file: Optional[str],
 ) -> Dict[str, Any]:
-    rag_root = os.path.join(output_dir, "rag")
+    rag_root = paths.own(output_dir, "rag")
     _safe_mkdir(rag_root)
-    if context_file:
-        context_path = context_file
-        if not os.path.isabs(context_path):
-            context_path = os.path.join(output_dir, context_path)
-    else:
-        context_path = os.path.join(rag_root, f"{stage_name}_context.md")
-    meta_path = os.path.join(rag_root, f"{stage_name}_matches.json")
+    context_path = paths.resolve(context_file, base=output_dir) or paths.own(rag_root, f"{stage_name}_context.md")
+    meta_path = paths.own(rag_root, f"{stage_name}_matches.json")
     with open(context_path, "w", encoding="utf-8") as handle:
         handle.write(context.strip() + "\n")
     with open(meta_path, "w", encoding="utf-8") as handle:
@@ -446,6 +502,7 @@ def _stage_rag_context(
     stage: PipelineStage,
     rag_index: Optional[RagIndex],
     rag_cfg: Dict[str, Any],
+    paths: ConfigPaths,
     output_dir: str,
 ) -> Dict[str, Any]:
     stage_cfg = stage.rag if isinstance(stage.rag, dict) else {}
@@ -472,6 +529,7 @@ def _stage_rag_context(
     ]
     context = "\n\n".join([f"[{m.source}]\n{m.text}" for m in matches])
     files = _write_rag_context(
+        paths=paths,
         output_dir=output_dir,
         stage_name=stage.name,
         query=query,
@@ -688,10 +746,33 @@ def _run_command(
     return result
 
 
+def _stage_workspace_problem(
+    stage: PipelineStage,
+    *,
+    project_root: str,
+    workspace_root: str,
+    version: str,
+    clean_workspaces: bool,
+) -> Optional[str]:
+    """Return why the workspace of a stage must not be used, or None."""
+
+    if stage.workspace_mode == "project":
+        return None
+    if clean_workspaces:
+        if path_without_links(workspace_root, version, stage.name) is None:
+            return "stage stopped: there is a link in the path of its workspace, so the workspace is not deleted"
+    elif not resolve_project_file(
+        workspace_root, os.path.join(version, stage.name), extra_roots=(project_root,), log=False
+    ):
+        return "stage stopped: a link in the path of its workspace leads out of the workspace folder"
+    return None
+
+
 def _resolve_stage_workspace(
     stage: PipelineStage,
     *,
     project_root: str,
+    output_dir: str,
     workspace_root: str,
     version: str,
     clean_workspaces: bool,
@@ -707,15 +788,20 @@ def _resolve_stage_workspace(
 
     stage_dir = os.path.join(workspace_root, version, stage.name)
     if clean_workspaces and os.path.exists(stage_dir):
-        shutil.rmtree(stage_dir)
+        # Checked again right before the folder is deleted.
+        existing = path_without_links(workspace_root, version, stage.name)
+        if existing is None:
+            raise RuntimeError("There is a link in the path of the stage workspace; it is not deleted.")
+        shutil.rmtree(existing)
         notes.append("cleaned existing workspace")
 
     _safe_mkdir(stage_dir)
-    _copy_tree(project_root, stage_dir, ignore)
+    own = (output_dir, workspace_root)
+    _copy_tree(project_root, stage_dir, ignore, project_root=project_root, own=own)
     notes.append("copied project into workspace")
 
     if overlay_enabled and overlay_root and os.path.isdir(overlay_root):
-        _copy_tree(overlay_root, stage_dir, ignore)
+        _copy_tree(overlay_root, stage_dir, ignore, project_root=project_root, own=own)
         notes.append("overlayed solver workspace")
 
     return stage_dir, notes
@@ -724,6 +810,7 @@ def _resolve_stage_workspace(
 def _collect_artifacts(
     stage: PipelineStage,
     *,
+    project_root: str,
     workspace: str,
     artifacts_root: str,
     version: str,
@@ -731,7 +818,8 @@ def _collect_artifacts(
     collected: List[Dict[str, str]] = []
     if not stage.artifacts:
         return collected
-    stage_root = os.path.join(artifacts_root, version, stage.name)
+    roots = (project_root,)
+    stage_root = resolve_project_dir(artifacts_root, os.path.join(version, stage.name), extra_roots=roots)
     for item in stage.artifacts:
         rel_path = str(item).strip()
         if not rel_path:
@@ -740,10 +828,19 @@ def _collect_artifacts(
         if not os.path.exists(source):
             collected.append({"path": rel_path, "status": "missing"})
             continue
-        dest = os.path.join(stage_root, rel_path)
+        source = resolve_project_file(workspace, rel_path, extra_roots=roots)
+        name = os.path.relpath(os.path.join(workspace, rel_path), workspace)
+        dest = None
+        if source and stage_root and name.split(os.sep)[0] != os.pardir:
+            dest = resolve_project_dir(stage_root, os.path.dirname(name), extra_roots=roots)
+        if not dest:
+            collected.append({"path": rel_path, "status": "skipped"})
+            continue
+        dest = os.path.normpath(os.path.join(dest, os.path.basename(name)))
         _safe_mkdir(os.path.dirname(dest))
+        _drop_link_that_leads_out(dest, (stage_root, project_root))
         if os.path.isdir(source):
-            shutil.copytree(source, dest, dirs_exist_ok=True)
+            _copy_tree(source, dest, project_root=project_root, own=(artifacts_root,))
         else:
             shutil.copy2(source, dest)
         collected.append({"path": rel_path, "status": "copied", "dest": dest})
@@ -972,6 +1069,7 @@ def _classify_failure(command: str, result: Dict[str, Any]) -> Dict[str, str]:
 
 def _write_solver_context(
     *,
+    paths: ConfigPaths,
     output_dir: str,
     project_root: str,
     solver_workspace: Optional[str],
@@ -980,10 +1078,10 @@ def _write_solver_context(
     failure_type: str,
     failure_summary: str,
 ) -> str:
-    context_dir = os.path.join(output_dir, "solver_context")
+    context_dir = paths.own(output_dir, "solver_context")
     _safe_mkdir(context_dir)
     filename = f"{stage_name}_failure_context.md"
-    path = os.path.join(context_dir, filename)
+    path = paths.own(context_dir, filename)
     focus = _focus_files_from_failure(project_root, failure_summary or "")
     focus_files = focus.get("focus_files") or []
     req_ids = focus.get("req_ids") or []
@@ -1280,23 +1378,15 @@ def _recent_solver_workspace_changes(workspace_root: Optional[str], max_files: i
 def _approval_status(
     stage: PipelineStage,
     approvals_cfg: Dict[str, str],
-    project_root: str,
-    default_base_dir: str,
+    paths: ConfigPaths,
+    approvals_dir: str,
 ) -> Tuple[bool, str]:
     if not stage.requires_approval:
         return True, ""
-
-    approval_file = stage.approval_file
-    if approval_file:
-        approval_path = _resolve_path(project_root, approval_file)
-    else:
-        base_dir = approvals_cfg.get("base_dir") or default_base_dir
-        suffix = approvals_cfg.get("default_suffix") or ".ok"
-        approval_path = _resolve_path(project_root, os.path.join(base_dir, f"{stage.name}{suffix}"))
-
-    if approval_path and os.path.exists(approval_path):
-        return True, approval_path
-    return False, approval_path or ""
+    name = f"{stage.name}{approvals_cfg.get('default_suffix') or '.ok'}"
+    if not is_single_name(name):
+        name = f"{stage.name}.ok"
+    return paths.approval(stage.approval_file, approvals_dir, name)
 
 
 def _solver_output_dir(
@@ -1304,15 +1394,16 @@ def _solver_output_dir(
     default: Optional[str],
     *,
     solver_root: str,
-    project_root: str,
+    paths: ConfigPaths,
 ) -> Optional[str]:
-    """Return the configured output folder if it is in the project, else the default."""
+    """Return the configured output folder if it is allowed, else the default."""
 
     path = str(configured or "").strip()
     if not path:
         return default
-    extra_roots = (project_root,) if os.path.isabs(path) else ()
-    return resolve_project_dir(solver_root, path, extra_roots=extra_roots) or default
+    if os.path.isabs(path):
+        return paths.resolve(path) or default
+    return resolve_project_dir(solver_root, path) or default
 
 
 def _load_project_solution(path: str) -> Optional[Dict[str, Any]]:
@@ -1708,12 +1799,13 @@ def _run_remediation_commands(
 def _append_security_issue(
     output_dir: str,
     *,
+    paths: ConfigPaths,
     stage_name: str,
     command_results: List[Dict[str, Any]],
     remediation_results: List[Dict[str, Any]],
 ) -> str:
     _safe_mkdir(output_dir)
-    issue_path = os.path.join(output_dir, "security_issues.jsonl")
+    issue_path = paths.own(output_dir, "security_issues.jsonl")
     issue = {
         "timestamp": datetime.now(UK_TZ).strftime(UK_DATETIME_FORMAT),
         "stage": stage_name,
@@ -1800,11 +1892,12 @@ def run_delivery_pipeline(
         solver_enabled = False
     version = _compute_version(project_root, config.versioning)
 
-    output_dir = _resolve_path(project_root, config.output_dir) or os.path.join(project_root, DEFAULT_OUTPUT_DIR)
-    workspace_root = _resolve_path(project_root, config.workspace_root) or os.path.join(output_dir, "workspaces")
-    artifacts_root = _resolve_path(project_root, config.artifacts_root) or os.path.join(output_dir, "artifacts")
+    paths = ConfigPaths.for_config(project_root, config_path)
+    output_dir = paths.resolve(config.output_dir) or paths.own(project_root, DEFAULT_OUTPUT_DIR)
+    workspace_root = paths.resolve(config.workspace_root) or paths.own(output_dir, "workspaces")
+    artifacts_root = paths.resolve(config.artifacts_root) or paths.own(output_dir, "artifacts")
     approvals_cfg = config.approvals or {}
-    approvals_dir = _resolve_path(project_root, approvals_cfg.get("base_dir")) or os.path.join(output_dir, "approvals")
+    approvals_dir = paths.resolve(approvals_cfg.get("base_dir")) or paths.own(output_dir, "approvals")
 
     _safe_mkdir(output_dir)
     _safe_mkdir(workspace_root)
@@ -1812,12 +1905,12 @@ def run_delivery_pipeline(
     _safe_mkdir(approvals_dir)
 
     if not output_path:
-        output_path = os.path.join(output_dir, f"pipeline_report_{version}.json")
+        output_path = paths.own(output_dir, f"pipeline_report_{version}.json")
 
     version_file = _write_version_file(
         version,
         versioning=config.versioning,
-        project_root=project_root,
+        paths=paths,
         output_dir=output_dir,
     )
 
@@ -1875,6 +1968,7 @@ def run_delivery_pipeline(
         version=version,
         allow_run=allow_run,
         approvals_dir=approvals_dir,
+        paths=paths,
     )
     vcs_details = vcs_result.details
     expected_sha = _pipeline_head_sha(project_root) if allow_run else None
@@ -1961,8 +2055,8 @@ def run_delivery_pipeline(
         approval_present, approval_path = _approval_status(
             stage,
             approvals_cfg,
-            project_root,
-            default_base_dir=approvals_dir,
+            paths,
+            approvals_dir=approvals_dir,
         )
         stage_notes: List[str] = []
         if stage.requires_approval and not approval_present:
@@ -2032,10 +2126,30 @@ def run_delivery_pipeline(
             stage_mcp_results = []
             workspace = None
             artifacts = []
+        elif workspace_problem := _stage_workspace_problem(
+            stage,
+            project_root=project_root,
+            workspace_root=workspace_root,
+            version=version,
+            clean_workspaces=config.clean_workspaces,
+        ):
+            stage_status = "failed"
+            failed = True
+            phase_result = PhaseResult.error("stage workspace not usable")
+            stage_notes.append(workspace_problem)
+            logger.error("Stage %s: %s", stage.name, workspace_problem)
+            command_results = []
+            stage_recoveries = []
+            stage_solver_attempts = []
+            stage_rag_info = {}
+            stage_mcp_results = []
+            workspace = None
+            artifacts = []
         else:
             workspace, workspace_notes = _resolve_stage_workspace(
                 stage,
                 project_root=project_root,
+                output_dir=output_dir,
                 workspace_root=workspace_root,
                 version=version,
                 clean_workspaces=config.clean_workspaces,
@@ -2089,6 +2203,7 @@ def run_delivery_pipeline(
                         stage=stage,
                         rag_index=rag_index,
                         rag_cfg=config.rag or {},
+                        paths=paths,
                         output_dir=output_dir,
                     )
                     if stage_rag_info.get("context_path"):
@@ -2158,9 +2273,9 @@ def run_delivery_pipeline(
                                 if solver_should_try:
                                     solver_attempts_used += 1
                                     solver_root = workspace if (solver_use_workspace and workspace) else project_root
-                                    solver_out_dir = os.path.join(output_dir, "solver_attempts")
+                                    solver_out_dir = paths.own(output_dir, "solver_attempts")
                                     _safe_mkdir(solver_out_dir)
-                                    solver_out_path = os.path.join(
+                                    solver_out_path = paths.own(
                                         solver_out_dir, f"{stage.name}_attempt{solver_attempts_used}.json"
                                     )
                                     req_path = None
@@ -2184,6 +2299,7 @@ def run_delivery_pipeline(
                                             req_path = req_candidate
                                     if not req_path:
                                         context_path = _write_solver_context(
+                                            paths=paths,
                                             output_dir=output_dir,
                                             project_root=project_root,
                                             solver_workspace=workspace,
@@ -2228,7 +2344,7 @@ def run_delivery_pipeline(
                                             solver_cfg.get("project_output_dir"),
                                             project_output_dir,
                                             solver_root=solver_root,
-                                            project_root=project_root,
+                                            paths=paths,
                                         ),
                                         codingagent=solver_codingagent,
                                         codingagent_fallback=solver_codingagent_fallback,
@@ -2361,6 +2477,7 @@ def run_delivery_pipeline(
                     if security_failed:
                         security_issue_path = _append_security_issue(
                             output_dir,
+                            paths=paths,
                             stage_name=stage.name,
                             command_results=command_results,
                             remediation_results=remediation_results,
@@ -2381,6 +2498,7 @@ def run_delivery_pipeline(
 
             artifacts = _collect_artifacts(
                 stage,
+                project_root=project_root,
                 workspace=workspace,
                 artifacts_root=artifacts_root,
                 version=version,

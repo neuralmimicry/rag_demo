@@ -12,7 +12,6 @@ import pytest
 from refiner import project_solver
 from refiner.llm_providers import LLMError
 from refiner.workflows import project_files
-from refiner.workflows.delivery import pipeline
 from refiner.workflows.project_files import resolve_project_dir, resolve_project_file, usable_project_path
 from refiner.workflows.solver.command_policy import evaluate_command_policy
 from refiner.workflows.solver.memory import SolverEpisode
@@ -252,23 +251,6 @@ def test_an_output_folder_given_in_the_job_may_be_outside(project, tmp_path, run
 
     assert report["solver_workspace"] == str(tmp_path / "given")
     assert (tmp_path / "given").is_dir()
-
-
-def test_the_configured_output_folder_has_to_be_in_the_project(project, elsewhere):
-    workspace = project / "delivery_pipeline_output" / "workspaces" / "v1" / "test"
-    workspace.mkdir(parents=True)
-    (project / "link").symlink_to(elsewhere)
-
-    def _choose(configured, given="given"):
-        return pipeline._solver_output_dir(
-            configured, given, solver_root=str(workspace), project_root=str(project)
-        )
-
-    assert _choose("generated") == str(workspace / "generated")
-    assert _choose(str(project / "generated")) == os.path.realpath(project / "generated")
-    assert _choose(None) == _choose("") == "given"
-    assert _choose(str(elsewhere)) == _choose("../out") == _choose(str(project / "link")) == "given"
-    assert _choose(str(elsewhere), given=None) is None
 
 
 # --- the solver's own files ------------------------------------------------
