@@ -295,6 +295,23 @@ Pushes are fast-forward only. There are two exceptions:
 - Privileged jobs may force-push branches under
   `REFINER_GITHUB_FORCE_PUSH_PREFIXES`.
 
+### Workflow files
+
+GitHub runs a pushed workflow by itself. Only privileged jobs therefore add or
+change files in `.github/workflows`:
+
+- in repositories of `REFINER_FORK_ORG`, with any token;
+- in every repository the deployment token pushes to.
+
+An ordinary user's job leaves such files out of its commit and pushes its
+other changes. The files stay in the job's workspace, and the job log names
+them. The push itself is checked too: the pushed files and every commit since
+the clone, in any spelling of the folder. The commit that was checked is the
+one that is pushed, and if it cannot be checked, nothing is pushed. Other
+files in `.github` are not restricted, because they start nothing without a
+workflow. Repositories elsewhere, reached with the user's own token, are not
+affected.
+
 ## Git the platform runs (REFINER-G04)
 
 After a job's runner exits, the web server commits and pushes the job's
@@ -341,6 +358,13 @@ Server-side git also gets:
   example on a developer machine), the job log says that the credential was
   readable by same-user processes while git ran.
 
+### Git's own folder
+
+The file editor and the solver's file steps leave `.git` alone, for every
+account: they refuse a path that names it, in any spelling, or that leads into
+it through a link. The same goes for a job's `requirements_relpath` and
+`repo_subdir`.
+
 ### Execution settings are server-owned
 
 An ordinary user's submission loses these keys: `solver_command_policy_mode`,
@@ -349,6 +373,8 @@ An ordinary user's submission loses these keys: `solver_command_policy_mode`,
 them on unprivileged jobs too, including resumed jobs and profile defaults.
 Such jobs run under the operator's `REFINER_USER_SOLVER_COMMAND_POLICY_MODE`
 (default `strict`). Admin and service jobs keep their choices.
+A runner flag for one of these settings in `extra_args` (for example
+`--project-run`) is refused with a message that names the flag.
 
 ## Settings
 

@@ -171,6 +171,7 @@ def test_repo_finalization_uses_git_prefix_for_post_push_sha_lookup(monkeypatch)
     monkeypatch.setattr(manager, "_git_commit", lambda *args: None)
     monkeypatch.setattr(manager, "_git_push", lambda *args: None)
     monkeypatch.setattr(manager, "_get_github_token", lambda git_job: "test-token")
+    monkeypatch.setattr(manager, "_leave_out_workflow_files", lambda *args: [])
     monkeypatch.setattr(
         refiner_web,
         "verify_repository_builds",
@@ -192,6 +193,7 @@ def test_git_push_reuses_deterministic_restart_branch_with_lease(monkeypatch):
     manager = object.__new__(refiner_web.JobManager)
     job = _Job()
     job.job_id = "abcd1234" + "0" * 24
+    job.repo_info = {"fork_org": "alice"}
     commands = []
 
     def fake_git_run(command, cwd, git_job=None, token=None, job=None):
@@ -211,14 +213,14 @@ def test_git_push_reuses_deterministic_restart_branch_with_lease(monkeypatch):
     manager._git_push("/tmp/refiner-git-test/repo", "refiner/abcd1234", "test-token", job)
 
     assert commands == [
-        ["git", "ls-remote", "origin", "refs/heads/refiner/abcd1234"],
         ["git", "rev-parse", "HEAD"],
+        ["git", "ls-remote", "origin", "refs/heads/refiner/abcd1234"],
         [
             "git",
             "push",
             "--force-with-lease=refs/heads/refiner/abcd1234:remote-sha",
             "origin",
-            "HEAD:refiner/abcd1234",
+            "local-sha:refs/heads/refiner/abcd1234",
         ],
     ]
 

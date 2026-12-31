@@ -98,6 +98,7 @@ from refiner.runtime.git_safety import (
     GitWorkspaceError,
     auth_config,
     git_isolation,
+    in_git_folder,
     pinned_remote_url,
     safe_git_env,
     sanitize_repo_config,
@@ -729,6 +730,8 @@ JOB_META_FILENAME = "job.json"
 # the shared projects and workspace roots (REFINER-G01).  Ordinary users are
 # always confined to their own workspace root and their job's directories.
 JOB_EXTRA_ALLOWED_ROOTS = split_paths_env(os.getenv("REFINER_JOB_ALLOWED_ROOTS"))
+# GitHub's workflow folder in any spelling, from the top of the repository.
+WORKFLOW_FILES_PATHSPEC = ":(top,icase).github/workflows"
 # Files in a job directory that hold server state.  The job editor must never
 # write them: the metadata file carries the signed trust stamp and the token
 # fields, and the events file feeds usage accounting.
@@ -1246,7 +1249,9 @@ def _editor_root_candidates(job: "Job") -> List[Dict[str, Any]]:
 
 
 def _editor_assert_writable(root_entry: Dict[str, Any], rel: str) -> None:
-    """Refuse editor writes to a root's protected server files."""
+    """Refuse editor writes to git's own folder and a root's protected server files."""
+    if in_git_folder(os.path.join(root_entry.get("path") or "", rel)):
+        raise ValueError("The editor leaves git's own folder alone.")
     protected = set(root_entry.get("protected_names") or [])
     if not protected or not rel:
         return
@@ -8379,6 +8384,7 @@ class JobManager:
         clone_url = f"https://github.com/{fork_org}/{fork_name}.git"
         self._git_clone(clone_url, workspace, default_branch, token, job)
         self._git_checkout(workspace, branch_name, job)
+        source_commit = self._head_commit(workspace, job)
 
         rollback_commit = str(payload.get("rollback_commit") or "").strip()
         if rollback_commit:
@@ -8426,6 +8432,7 @@ class JobManager:
             "default_branch": repo_default_branch,
             "remote_branch_protected": bool(remote_protected),
             "credential_source": credential.source,
+            "source_commit": source_commit,
         }
         if not job.project_name:
             job.project_name = repo
@@ -8563,6 +8570,7 @@ class JobManager:
         clone_url = f"https://github.com/{fork_org}/{repo_name}.git"
         self._git_clone(clone_url, workspace, default_branch, token, job)
         self._git_checkout(workspace, branch_name, job)
+        source_commit = self._head_commit(workspace, job)
 
         requirements_rel = (payload.get("requirements_relpath") or "requirements.md").strip()
         try:
@@ -8592,6 +8600,7 @@ class JobManager:
             "default_branch": default_branch,
             "credential_source": credential.source,
             "starter_sig": _job_value_signature(job, "starter-repo", full_name),
+            "source_commit": source_commit,
         }
         if not job.project_name:
             job.project_name = project_name
@@ -8618,8 +8627,14 @@ class JobManager:
         commit_message = job.payload.get("commit_message") or f"Refiner updates ({job.job_id[:8]})"
         self._git_config(workspace, author_name, author_email, job)
         self._git_add_all(workspace, job)
-        self._git_commit(workspace, commit_message, job)
         token = self._get_github_token(job)
+        if self._leave_out_workflow_files(workspace, token, job):
+            staged = self._git_run(["git", "diff", "--cached", "--quiet"], workspace, job)
+            if staged.returncode == 0:
+                job.append_log("No other changes to push.")
+                job.repo_info["commit_sha"] = base_commit_sha or None
+                return
+        self._git_commit(workspace, commit_message, job)
         self._git_push(workspace, branch, token, job)
         sha_result = self._git_run(["git", "rev-parse", "HEAD"], workspace, job)
         commit_sha = (sha_result.stdout or "").strip()
@@ -9092,6 +9107,109 @@ class JobManager:
                 return
             raise ValueError(f"git commit failed: {stderr}")
 
+    def _head_commit(self, workspace: str, job: Job) -> Optional[str]:
+        """The checked-out commit; recorded before the job changes anything."""
+        result = self._git_run(["git", "rev-parse", "--verify", "HEAD"], cwd=workspace, job=job)
+        commit = (result.stdout or "").strip()
+        return commit if result.returncode == 0 and re.fullmatch(r"[0-9a-f]{40,64}", commit) else None
+
+    # -- workflow files --------------------------------------------------
+    #
+    # GitHub starts a pushed workflow by itself, so in the platform's own
+    # organisation, and wherever the platform's GitHub access is used, only
+    # administrators and service accounts add or change one.  Nothing else in
+    # ``.github`` is restricted: a local action or script starts nothing
+    # without a workflow.
+
+    def _workflow_files_are_reserved(self, token: Optional[str], job: Job) -> bool:
+        """Whether this job's push must leave the workflow files as they are."""
+        if is_privileged_trust(_job_trust(job)):
+            return False
+        if token and token == _github_platform_token():
+            return True
+        info = job.repo_info if isinstance(getattr(job, "repo_info", None), dict) else {}
+        try:
+            remote = self._job_remote_url(job)
+        except GitWorkspaceError:
+            return True
+        if remote:
+            owner = urlparse(remote).path.strip("/").split("/", 1)[0]
+        else:
+            owner = str(info.get("fork_org") or info.get("owner") or "").strip()
+        return not owner or owner.lower() == self._github_policy_config().starter_org.lower()
+
+    def _workflow_check(self, command: List[str], workspace: str, job: Job) -> str:
+        result = self._git_run(command, cwd=workspace, job=job)
+        if result.returncode != 0:
+            raise ValueError("git push refused: the workflow files of this repository could not be checked")
+        return result.stdout or ""
+
+    def _workflow_base(self, job: Job) -> str:
+        """The commit the job started from, as the server recorded it."""
+        info = job.repo_info if isinstance(getattr(job, "repo_info", None), dict) else {}
+        base = str(info.get("source_commit") or "")
+        if not re.fullmatch(r"[0-9a-f]{40,64}", base):
+            raise ValueError(
+                "git push refused: the workflow files of this repository could not be checked, because the "
+                "commit this job started from is not known. Submit the work as a new job."
+            )
+        return base
+
+    #: The check reads the objects themselves, not replacements for them or a
+    #: summary file in the workspace.
+    _REAL_OBJECTS = ("--no-replace-objects", "-c", "core.commitGraph=false")
+
+    def _leave_out_workflow_files(self, workspace: str, token: Optional[str], job: Job) -> List[str]:
+        """Take workflow files out of the commit; they stay in the workspace."""
+        if not self._workflow_files_are_reserved(token, job):
+            return []
+        base = self._workflow_base(job)
+        listed = self._workflow_check(
+            ["git", *self._REAL_OBJECTS, "diff", "--cached", "--name-only", "--no-renames", "-z", base, "--", WORKFLOW_FILES_PATHSPEC],
+            workspace,
+            job,
+        )
+        names = [name for name in listed.split("\0") if name]
+        if not names:
+            return []
+        self._workflow_check(
+            ["git", *self._REAL_OBJECTS, "reset", "-q", base, "--", WORKFLOW_FILES_PATHSPEC], workspace, job
+        )
+        more = f" and {len(names) - 20} more" if len(names) > 20 else ""
+        job.append_log(
+            f"Not pushed: {', '.join(names[:20])}{more}. Only an administrator can add or change files in "
+            ".github/workflows of this repository. The files stay in the job's workspace, and all other "
+            "changes are pushed."
+        )
+        return names
+
+    def _require_unchanged_workflows(self, workspace: str, commit: str, job: Job) -> None:
+        """Refuse a push of ``commit`` that changes a workflow file, or did so on the way.
+
+        The pushed files are compared with the commit the job started from,
+        and every commit since then counts too, in any spelling of the
+        folder.  A ``.github`` that is not a plain folder (a link, a
+        submodule) is refused as well.
+        """
+        base = self._workflow_base(job)
+        git = ["git", *self._REAL_OBJECTS]
+        changed = self._workflow_check(
+            [*git, "diff", "--name-only", "--no-renames", "-z", base, commit, "--", WORKFLOW_FILES_PATHSPEC], workspace, job
+        ) or self._workflow_check(
+            [*git, "rev-list", "--full-history", "--max-count=1", f"{base}..{commit}", "--", WORKFLOW_FILES_PATHSPEC], workspace, job
+        )
+        entries = self._workflow_check([*git, "ls-tree", "-z", commit], workspace, job)
+        linked = False
+        for entry in entries.split("\0"):
+            kind, _, name = entry.partition("\t")
+            if name.lower() == ".github" and " tree " not in kind:
+                linked = True
+        if changed or linked:
+            raise ValueError(
+                "git push refused: only an administrator can add or change files in .github/workflows of this "
+                "repository. The job's files stay in its workspace."
+            )
+
     def _git_push(self, workspace: str, branch: str, token: Optional[str], job: Job) -> None:
         """Push the job's work branch under the branch policy (REFINER-G03).
 
@@ -9123,6 +9241,14 @@ class JobManager:
             remote = self._job_remote_url(job) or "origin"
         except GitWorkspaceError as exc:
             raise ValueError(f"git push refused: {exc}") from None
+        # One commit from here on: what is checked is what is pushed, also when
+        # HEAD moves in between.
+        local_result = self._git_run(["git", "rev-parse", "HEAD"], cwd=workspace, job=job)
+        local_sha = (local_result.stdout or "").strip()
+        if local_result.returncode != 0 or not local_sha:
+            raise ValueError(f"git local commit lookup failed: {local_result.stderr.strip()}")
+        if self._workflow_files_are_reserved(token, job):
+            self._require_unchanged_workflows(workspace, local_sha, job)
         remote_result = self._git_run(
             ["git", "ls-remote", remote, remote_ref],
             cwd=workspace,
@@ -9138,10 +9264,6 @@ class JobManager:
                 remote_sha = fields[0].strip()
                 break
 
-        local_result = self._git_run(["git", "rev-parse", "HEAD"], cwd=workspace, job=job)
-        local_sha = (local_result.stdout or "").strip()
-        if local_result.returncode != 0 or not local_sha:
-            raise ValueError(f"git local commit lookup failed: {local_result.stderr.strip()}")
         if remote_sha == local_sha:
             job.append_log(f"Remote branch {branch} already points to {local_sha}; skipping push.")
             return
@@ -9152,11 +9274,11 @@ class JobManager:
                 "push",
                 f"--force-with-lease={remote_ref}:{remote_sha}",
                 remote,
-                f"HEAD:{branch}",
+                f"{local_sha}:{remote_ref}",
             ]
         else:
             # Fast-forward only: git itself refuses to rewrite history here.
-            push_command = ["git", "push", remote, f"HEAD:{branch}"]
+            push_command = ["git", "push", remote, f"{local_sha}:{remote_ref}"]
         result = self._git_run(push_command, cwd=workspace, job=job, token=token)
         if result.returncode != 0:
             stderr = result.stderr.strip()

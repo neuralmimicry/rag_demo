@@ -322,8 +322,8 @@ def test_push_targets_the_pinned_url_not_origin(tmp_path, monkeypatch):
     monkeypatch.setattr(refiner_web, "check_push_branch", lambda branch, **kwargs: branch)
     manager._git_push(str(tmp_path), "refiner/feedface", "push-token", job)
 
-    assert commands[0] == ["git", "ls-remote", REMOTE, "refs/heads/refiner/feedface"]
-    assert commands[-1] == ["git", "push", REMOTE, "HEAD:refiner/feedface"]
+    assert commands[1] == ["git", "ls-remote", REMOTE, "refs/heads/refiner/feedface"]
+    assert commands[-1] == ["git", "push", REMOTE, "local:refs/heads/refiner/feedface"]
 
 
 def test_pipeline_git_runs_without_hooks_or_runner_credentials(workspace, tmp_path, monkeypatch):

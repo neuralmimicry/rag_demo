@@ -368,7 +368,13 @@ jobs:
       fail-fast: false
       max-parallel: 1
       matrix:
+        # One at a time, in this order.
         include:
+          - platform: linux/arm64
+            runner_labels: '["self-hosted","Linux","ARM64"]'
+            runner_arch: aarch64
+            variant: arm64-64k-hwe
+            page_size: 64k-hwe
           - platform: linux/amd64
             runner_labels: '["self-hosted","Linux","X64"]'
             runner_arch: x86_64
@@ -379,11 +385,6 @@ jobs:
             runner_arch: aarch64
             variant: arm64-4k
             page_size: 4k
-          - platform: linux/arm64
-            runner_labels: '["self-hosted","Linux","ARM64"]'
-            runner_arch: aarch64
-            variant: arm64-64k-hwe
-            page_size: 64k-hwe
 
     steps:
       - name: Check out exact image source
