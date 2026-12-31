@@ -132,6 +132,20 @@ def test_a_name_in_the_template_masks_its_argument(log):
     ]
 
 
+def test_a_traceback_is_masked_and_complete(log):
+    logger, stream = log
+    try:
+        raise ConnectionError("no route to " + address("https", f"alice:{VALUE}", "example.org"))
+    except ConnectionError:
+        logger.exception("request failed")
+    logger.warning("no exception here", stack_info=True)
+    lines = stream.getvalue().splitlines()
+    assert lines[:2] == ["request failed", "Traceback (most recent call last):"]
+    assert "ConnectionError: no route to https://alice:***@example.org" in lines
+    assert "no exception here" in lines and "Stack (most recent call last):" in lines
+    assert VALUE not in stream.getvalue().split("Stack (")[0].rsplit("ConnectionError: ", 1)[1]
+
+
 def test_arguments_that_do_not_fit_the_template_are_masked_too(log, capsys):
     logger, stream = log
     logger.warning("only %d number", f"token={VALUE}")

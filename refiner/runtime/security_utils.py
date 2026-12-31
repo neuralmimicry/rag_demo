@@ -164,7 +164,20 @@ class RedactionFilter(logging.Filter):
                 record.msg, record.args = redacted, ()
         except Exception:
             self._redact_parts(record)
+        self._redact_trace(record)
         return True
+
+    @staticmethod
+    def _redact_trace(record: logging.LogRecord) -> None:
+        """The handler adds the traceback after the message, so it is written
+        out here first."""
+        try:
+            if record.exc_info and not record.exc_text:
+                record.exc_text = logging.Formatter().formatException(record.exc_info)
+            record.exc_text = redact_text(record.exc_text)
+            record.stack_info = redact_text(record.stack_info)
+        except Exception:
+            record.exc_info = record.exc_text = record.stack_info = None
 
     @staticmethod
     def _redact_parts(record: logging.LogRecord) -> None:
