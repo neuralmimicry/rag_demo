@@ -176,14 +176,6 @@ def load_pipeline_config(path: str) -> PipelineConfig:
     )
 
 
-def _resolve_path(root: str, value: Optional[str]) -> Optional[str]:
-    if not value:
-        return None
-    if os.path.isabs(value):
-        return value
-    return os.path.normpath(os.path.join(root, value))
-
-
 def _safe_version(value: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", value).strip("-")
     return cleaned if is_single_name(cleaned) else "unknown"
@@ -272,11 +264,8 @@ def _build_ignore(project_root: str, output_dir: str, extra_ignored: List[str]):
     return _ignore
 
 
-def _drop_link_that_leads_out(path: str, roots: Tuple[str, ...]) -> None:
-    """Remove a link at the place of a file that is about to be written."""
-
-    if os.path.islink(path) and resolve_project_file(roots[0], path, extra_roots=roots[1:], log=False) is None:
-        os.unlink(path)
+def _leads_out(path: str, root: str, roots: Tuple[str, ...], *, log: bool) -> bool:
+    return os.path.islink(path) and resolve_project_file(root, path, extra_roots=roots, log=log) is None
 
 
 def _leads_back(path: str, src: str, real_dest: str, own: List[str]) -> bool:
@@ -301,9 +290,18 @@ def _leads_back(path: str, src: str, real_dest: str, own: List[str]) -> bool:
     return False
 
 
-def _copy_tree(src: str, dest: str, ignore=None, *, project_root: str, own: Tuple[str, ...]) -> None:
-    """Copy a folder over ``dest`` without writing through links that lead out.
+def _copy_tree(
+    src: str,
+    dest: str,
+    ignore=None,
+    *,
+    roots: Tuple[str, ...],
+    own: Tuple[str, ...],
+) -> None:
+    """Copy a folder over ``dest``.
 
+    A link in ``src`` that leads out of it and of ``roots`` is not copied, and
+    a link in ``dest`` that leads out is replaced. Other links are followed.
     ``own`` are the folders that the pipeline fills. They are not copied, also
     not through a link, so a copy never contains itself.
     """
@@ -318,10 +316,11 @@ def _copy_tree(src: str, dest: str, ignore=None, *, project_root: str, own: Tupl
         for entry in entries:
             if entry in left_out:
                 continue
-            if _leads_back(os.path.join(dirpath, entry), src, real_dest, own_folders):
+            source = os.path.join(dirpath, entry)
+            if _leads_out(source, src, roots, log=True) or _leads_back(source, src, real_dest, own_folders):
                 left_out.add(entry)
-            else:
-                _drop_link_that_leads_out(os.path.join(target, entry), (dest, project_root))
+            elif _leads_out(os.path.join(target, entry), dest, roots, log=False):
+                os.unlink(os.path.join(target, entry))
         return list(left_out)
 
     shutil.copytree(src, dest, ignore=_ignore, dirs_exist_ok=True)
@@ -345,10 +344,11 @@ def _read_text_file(path: str, max_bytes: int) -> str:
 
 
 def _resolve_rag_documents(
-    project_root: str,
+    paths: ConfigPaths,
     rag_cfg: Dict[str, Any],
     ignored_dirs: List[str],
 ) -> List[RagDocument]:
+    project_root = paths.project_root
     max_docs = int(rag_cfg.get("max_docs") or 40)
     max_bytes = int(rag_cfg.get("max_doc_bytes") or 400000)
     docs: List[RagDocument] = []
@@ -364,17 +364,20 @@ def _resolve_rag_documents(
         doc_id = f"doc-{len(docs) + 1:03d}"
         docs.append(RagDocument(doc_id=doc_id, source=source, text=text, metadata={}))
 
+    def _add_file(path: str, *, skip_large: bool = False) -> None:
+        resolved = paths.resolve(path)
+        if resolved is None or not os.path.isfile(resolved):
+            return
+        if skip_large and os.path.getsize(resolved) > max_bytes:
+            return
+        name = os.path.relpath(os.path.join(project_root, path), project_root)
+        _add_doc(name, _read_text_file(resolved, max_bytes))
+
     for entry in sources:
         if len(docs) >= max_docs:
             break
         if isinstance(entry, str):
-            path = entry
-            abs_path = path if os.path.isabs(path) else os.path.join(project_root, path)
-            if not os.path.isfile(abs_path):
-                continue
-            text = _read_text_file(abs_path, max_bytes)
-            rel = os.path.relpath(abs_path, project_root)
-            _add_doc(rel, text)
+            _add_file(entry)
             continue
         if isinstance(entry, dict):
             text = str(entry.get("text") or "").strip()
@@ -385,12 +388,7 @@ def _resolve_rag_documents(
                 continue
             path = entry.get("path")
             if path:
-                abs_path = path if os.path.isabs(path) else os.path.join(project_root, str(path))
-                if not os.path.isfile(abs_path):
-                    continue
-                text = _read_text_file(abs_path, max_bytes)
-                rel = os.path.relpath(abs_path, project_root)
-                _add_doc(rel, text)
+                _add_file(str(path))
 
     auto_sources = bool(rag_cfg.get("auto_sources", True))
     if auto_sources and len(docs) < max_docs:
@@ -426,28 +424,20 @@ def _resolve_rag_documents(
                 ext = os.path.splitext(lower)[1]
                 if ext and ext not in allowed_exts:
                     continue
-                abs_path = os.path.join(dirpath, filename)
-                try:
-                    if os.path.getsize(abs_path) > max_bytes:
-                        continue
-                except Exception:
-                    continue
-                text = _read_text_file(abs_path, max_bytes)
-                rel = os.path.relpath(abs_path, project_root)
-                _add_doc(rel, text)
+                _add_file(os.path.relpath(os.path.join(dirpath, filename), project_root), skip_large=True)
             if len(docs) >= max_docs:
                 break
     return docs
 
 
 def _build_rag_index(
-    project_root: str,
+    paths: ConfigPaths,
     rag_cfg: Dict[str, Any],
     ignored_dirs: List[str],
 ) -> Tuple[Optional[RagIndex], Dict[str, Any]]:
     if not rag_cfg or not rag_cfg.get("enabled", False):
         return None, {}
-    docs = _resolve_rag_documents(project_root, rag_cfg, ignored_dirs)
+    docs = _resolve_rag_documents(paths, rag_cfg, ignored_dirs)
     if not docs:
         return None, {"documents": 0, "chunks": 0, "sources": []}
     chunk_size = int(rag_cfg.get("chunk_size") or 1200)
@@ -797,11 +787,11 @@ def _resolve_stage_workspace(
 
     _safe_mkdir(stage_dir)
     own = (output_dir, workspace_root)
-    _copy_tree(project_root, stage_dir, ignore, project_root=project_root, own=own)
+    _copy_tree(project_root, stage_dir, ignore, roots=(project_root,), own=own)
     notes.append("copied project into workspace")
 
     if overlay_enabled and overlay_root and os.path.isdir(overlay_root):
-        _copy_tree(overlay_root, stage_dir, ignore, project_root=project_root, own=own)
+        _copy_tree(overlay_root, stage_dir, ignore, roots=(project_root,), own=own)
         notes.append("overlayed solver workspace")
 
     return stage_dir, notes
@@ -838,9 +828,10 @@ def _collect_artifacts(
             continue
         dest = os.path.normpath(os.path.join(dest, os.path.basename(name)))
         _safe_mkdir(os.path.dirname(dest))
-        _drop_link_that_leads_out(dest, (stage_root, project_root))
+        if _leads_out(dest, stage_root, roots, log=False):
+            os.unlink(dest)
         if os.path.isdir(source):
-            _copy_tree(source, dest, project_root=project_root, own=(artifacts_root,))
+            _copy_tree(source, dest, roots=(workspace, project_root), own=(artifacts_root,))
         else:
             shutil.copy2(source, dest)
         collected.append({"path": rel_path, "status": "copied", "dest": dest})
@@ -1249,11 +1240,9 @@ def _path_in_project(project_root: str, raw_path: str) -> Optional[str]:
     Only files of the project, with links resolved, are shown to the solver.
     """
 
-    root = os.path.realpath(project_root)
-    path = os.path.realpath(os.path.join(root, raw_path))
-    if not path.startswith(root + os.sep):
-        return None
-    return os.path.relpath(path, root)
+    path = resolve_project_file(project_root, raw_path, log=False)
+    name = os.path.relpath(path, os.path.realpath(project_root)) if path else os.curdir
+    return name if name != os.curdir else None
 
 
 def _excerpt_for_path(path: str, line: Optional[int]) -> str:
@@ -1449,14 +1438,23 @@ def _summarize_solver_ai(
     }
 
 
-def _solver_summary(data: Optional[Dict[str, Any]], project_root: str) -> Dict[str, Any]:
+def _solver_summary(
+    data: Optional[Dict[str, Any]],
+    project_root: str,
+    *,
+    extra_roots: Tuple[Optional[str], ...] = (),
+) -> Dict[str, Any]:
     if not data:
         return {}
     completion = data.get("completion_summary") if isinstance(data.get("completion_summary"), dict) else {}
     solver_workspace = data.get("solver_workspace")
     solver_workspace_path = None
     if isinstance(solver_workspace, str) and solver_workspace:
-        solver_workspace_path = _resolve_path(project_root, solver_workspace)
+        # The folder is copied over the stage workspace, so it has to be in the
+        # project or be the output folder that was given for this run.
+        solver_workspace_path = resolve_project_dir(
+            project_root, solver_workspace, extra_roots=[root for root in extra_roots if root and os.path.isabs(root)]
+        )
     return {
         "completion_summary": completion,
         "solver_workspace": solver_workspace,
@@ -1927,7 +1925,7 @@ def run_delivery_pipeline(
     language_details = detect_languages(project_root)
 
     solver_data = _load_project_solution(project_solution_path) if project_solution_path else None
-    solver_summary = _solver_summary(solver_data, project_root)
+    solver_summary = _solver_summary(solver_data, project_root, extra_roots=(project_output_dir,))
     solver_ai_orchestration = _solver_ai_orchestration(solver_data)
     solver_incomplete = bool(solver_summary.get("needs_more_iterations"))
     solver_gate = config.solver_gate
@@ -2028,7 +2026,7 @@ def run_delivery_pipeline(
             ignored_dirs.add(rel.split(os.sep)[0])
     ignore = _build_ignore(project_root, output_dir, config.extra_ignored)
 
-    rag_index, rag_meta = _build_rag_index(project_root, config.rag or {}, sorted(ignored_dirs))
+    rag_index, rag_meta = _build_rag_index(paths, config.rag or {}, sorted(ignored_dirs))
     mcp_servers = _resolve_mcp_servers(config.mcp or {})
     mcp_server_masks = [server.masked() for server in mcp_servers.values()]
 
@@ -2273,6 +2271,12 @@ def run_delivery_pipeline(
                                 if solver_should_try:
                                     solver_attempts_used += 1
                                     solver_root = workspace if (solver_use_workspace and workspace) else project_root
+                                    solver_output_dir = _solver_output_dir(
+                                        solver_cfg.get("project_output_dir"),
+                                        project_output_dir,
+                                        solver_root=solver_root,
+                                        paths=paths,
+                                    )
                                     solver_out_dir = paths.own(output_dir, "solver_attempts")
                                     _safe_mkdir(solver_out_dir)
                                     solver_out_path = paths.own(
@@ -2281,15 +2285,9 @@ def run_delivery_pipeline(
                                     req_path = None
                                     context_path = None
                                     if solver_requirements_path:
-                                        req_candidate = (
-                                            solver_requirements_path
-                                            if os.path.isabs(str(solver_requirements_path))
-                                            else _resolve_path(project_root, str(solver_requirements_path))
-                                        )
+                                        req_candidate = paths.resolve(solver_requirements_path)
                                         if not req_candidate or not os.path.exists(req_candidate):
-                                            logger.warning(
-                                                "Configured solver requirements_path not found: %s", req_candidate
-                                            )
+                                            logger.warning("Configured solver requirements_path not found")
                                         elif not _looks_like_requirements_doc(req_candidate):
                                             logger.warning(
                                                 "Configured solver requirements_path does not look like a requirements doc: %s",
@@ -2340,19 +2338,16 @@ def run_delivery_pipeline(
                                         allow_run=solver_allow_run,
                                         max_steps=solver_max_steps,
                                         max_iterations=solver_max_iterations,
-                                        project_output_dir=_solver_output_dir(
-                                            solver_cfg.get("project_output_dir"),
-                                            project_output_dir,
-                                            solver_root=solver_root,
-                                            paths=paths,
-                                        ),
+                                        project_output_dir=solver_output_dir,
                                         codingagent=solver_codingagent,
                                         codingagent_fallback=solver_codingagent_fallback,
                                         codingagent_model=solver_codingagent_model,
                                         codingagent_reasoning_effort=solver_codingagent_reasoning,
                                     )
                                     solver_attempt_data = _load_project_solution(solver_out_path)
-                                    solver_summary = _solver_summary(solver_attempt_data, solver_root)
+                                    solver_summary = _solver_summary(
+                                        solver_attempt_data, solver_root, extra_roots=(project_root, solver_output_dir)
+                                    )
                                     solver_attempt_ai = _solver_ai_orchestration(solver_attempt_data)
                                     solver_attempt = {
                                         "attempt": solver_attempts_used,

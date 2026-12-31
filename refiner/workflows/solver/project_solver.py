@@ -1319,6 +1319,19 @@ def _read_text_file(path: str, max_bytes: int) -> Optional[str]:
         return None
 
 
+def _read_project_file(
+    project_root: str,
+    path: str,
+    max_bytes: int,
+    *,
+    extra_roots: Tuple[str, ...] = (),
+) -> Optional[str]:
+    """Read a text file of the project; a file outside it is skipped."""
+
+    resolved = resolve_project_file(project_root, path, extra_roots=extra_roots)
+    return _read_text_file(resolved, max_bytes) if resolved else None
+
+
 def _python_parses(text: str) -> bool:
     try:
         ast.parse(text)
@@ -1421,7 +1434,7 @@ def _collect_sample_code_map(
             if ext not in CODE_FILE_EXTS:
                 continue
             rel_path = os.path.relpath(os.path.join(walk_root, filename), project_root)
-            text = _read_text_file(os.path.join(walk_root, filename), max_file_bytes)
+            text = _read_project_file(project_root, rel_path, max_file_bytes)
             if not text:
                 continue
             if not _is_sample_code_name(rel_path) and not _is_sample_code_text(text):
@@ -1545,7 +1558,7 @@ def _collect_helper_module_summaries(
                 continue
             if base not in KNOWN_HELPER_MODULES and not any(hint in base for hint in HELPER_MODULE_HINTS):
                 continue
-            text = _read_text_file(os.path.join(walk_root, filename), 200_000)
+            text = _read_project_file(project_root, rel_path, 200_000)
             if not text:
                 continue
             summary = _summarize_helper_module(text, rel_path)
@@ -1563,7 +1576,7 @@ def _collect_dataset_summary(
     max_files: int = 60,
 ) -> Dict[str, object]:
     data_root = os.path.join(project_root, "data")
-    if not os.path.isdir(data_root):
+    if not os.path.isdir(data_root) or resolve_project_file(project_root, "data") is None:
         return {"count": 0, "files": [], "paths": []}
     ignored = _ignored_dirnames(extra_ignored)
     files: List[str] = []
@@ -1588,8 +1601,11 @@ def _collect_eval_data_schema(project_root: str) -> Dict[str, object]:
     eval_path = os.path.join(project_root, "eval_data.json")
     if not os.path.isfile(eval_path):
         return {}
+    resolved = resolve_project_file(project_root, "eval_data.json")
+    if resolved is None:
+        return {}
     try:
-        with open(eval_path, "r", encoding="utf-8") as handle:
+        with open(resolved, "r", encoding="utf-8") as handle:
             data = json.load(handle)
     except Exception as exc:
         return {"path": eval_path, "error": str(exc)}
@@ -1704,7 +1720,7 @@ def _collect_related_test_snippets(
             continue
         if any(part in ignored for part in rel_path.split(os.sep)):
             continue
-        text = _read_text_file(abs_path, 200_000)
+        text = _read_project_file(project_root, rel_path, 200_000)
         if not text:
             continue
         assert_lines = [line for line in text.splitlines() if TEST_ASSERT_RE.search(line)]
@@ -2986,6 +3002,7 @@ def _scan_requirements_root(
     max_context_files: int,
     max_code_files: int,
     extra_ignored: Optional[List[str]] = None,
+    extra_roots: Tuple[str, ...] = (),
 ) -> Tuple[List[RequirementSource], List[str]]:
     sources_by_path: Dict[str, Dict[str, object]] = {}
     context_blocks: List[str] = []
@@ -3019,7 +3036,7 @@ def _scan_requirements_root(
             rel_path = os.path.relpath(path, root)
             if not _is_candidate_file(rel_path):
                 continue
-            text = _read_text_file(path, max_file_bytes)
+            text = _read_project_file(root, rel_path, max_file_bytes, extra_roots=extra_roots)
             if not text:
                 continue
             candidate_matches += 1
@@ -3064,7 +3081,7 @@ def _scan_requirements_root(
                 continue
             path = os.path.join(walk_root, filename)
             rel_path = os.path.relpath(path, root)
-            text = _read_text_file(path, max_file_bytes)
+            text = _read_project_file(root, rel_path, max_file_bytes, extra_roots=extra_roots)
             if not text:
                 continue
             todo_lines = _extract_todo_lines(text, max_lines=20)
@@ -5535,7 +5552,7 @@ def _collect_explicit_file_excerpts(
         seen.add(rel_path)
         if _path_has_ignored_segment(rel_path, ignored):
             continue
-        abs_path = _safe_path(project_root, rel_path)
+        abs_path = resolve_project_file(project_root, rel_path)
         if not abs_path or not os.path.isfile(abs_path):
             continue
         if _is_third_party_path(abs_path):
@@ -9084,6 +9101,8 @@ def _build_module_registry(
     requirements_register: Optional[Dict[str, object]],
     applied_steps_by_source: Dict[str, List[Dict[str, object]]],
     project_root: str,
+    *,
+    extra_roots: Tuple[str, ...] = (),
 ) -> Dict[str, object]:
     register_reqs = []
     if isinstance(requirements_register, dict):
@@ -9174,12 +9193,13 @@ def _build_module_registry(
                     "description": meta.get("description"),
                 }
             )
-        summary = _extract_module_summary(entry["abs_path"])
+        module_file = resolve_project_file(project_root, entry["abs_path"], extra_roots=extra_roots)
+        summary = _extract_module_summary(module_file) if module_file else ""
         if not summary:
             summaries = entry.get("step_summaries") or []
             if summaries:
                 summary = _truncate_text(" ".join(summaries[:3]), 240)
-        privacy_issues = _scan_module_for_privacy_issues(entry["abs_path"])
+        privacy_issues = _scan_module_for_privacy_issues(module_file) if module_file else []
         payload = {
             "path": entry.get("path"),
             "summary": summary,
@@ -11880,6 +11900,7 @@ def run_project_solver(
                 max_context_files=6,
                 max_code_files=80,
                 extra_ignored=None,
+                extra_roots=(project_root,),
             )
             mirror_filtered = []
             mirror_dropped = 0
@@ -14765,6 +14786,7 @@ def run_project_solver(
         requirements_register,
         applied_steps_by_source,
         project_root,
+        extra_roots=(solver_workspace,) if solver_workspace else (),
     )
     requirements_sanity_strict_global = _env_bool(
         "SOLVER_REQUIREMENTS_SANITY_STRICT_GLOBAL",
