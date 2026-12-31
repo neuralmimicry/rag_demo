@@ -31,6 +31,7 @@ UTC = dt.timezone.utc
 LOGGER = logging.getLogger(__name__)
 DEFAULT_ACCESS_TOKEN_TTL_SECONDS = int(os.getenv("REFINER_ACCESS_TOKEN_TTL", "43200"))
 DEFAULT_SSO_TOKEN_TTL_SECONDS = int(os.getenv("REFINER_SSO_TTL", "300"))
+SCHEMA_LOCK_TIMEOUT = "5s"
 
 SCHEMA_STATEMENTS: Sequence[str] = (
     """
@@ -236,9 +237,19 @@ SCHEMA_STATEMENTS: Sequence[str] = (
         ON nm_session_rooms (job_id, updated_at DESC)
     """,
     # A subject is unique only within its issuer, so the two are kept together.
+    # The look first is on purpose: ALTER TABLE takes the strongest lock on the
+    # table, even if the column is already there.
     """
-    ALTER TABLE nm_users
-        ADD COLUMN IF NOT EXISTS issuer TEXT
+    DO $$
+    BEGIN
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_attribute
+            WHERE attrelid = 'nm_users'::regclass AND attname = 'issuer' AND NOT attisdropped
+        ) THEN
+            ALTER TABLE nm_users ADD COLUMN IF NOT EXISTS issuer TEXT;
+        END IF;
+    END
+    $$
     """,
 ) + ASSISTANT_SCHEMA_STATEMENTS + RAG_SCHEMA_STATEMENTS
 
@@ -417,6 +428,9 @@ class PostgresCentralStore:
     def ensure_schema(self) -> None:
         with self.pool.connection() as conn:
             with conn.transaction():
+                # Queries of other sessions queue behind a step that waits for a
+                # lock. So it gives up soon, and the start tries again later.
+                conn.execute(f"SET LOCAL lock_timeout = '{SCHEMA_LOCK_TIMEOUT}'")
                 for statement in SCHEMA_STATEMENTS:
                     conn.execute(statement)
 
