@@ -324,8 +324,13 @@ SAMPLE_CODE_TEXT_HINTS = (
 )
 
 FILE_PATH_RE = re.compile(
-    r"(?P<path>[A-Za-z0-9_\-./\\]+\\.(?:md|txt|rst|yml|yaml|json|toml|ini|cfg|py|js|ts|tsx|jsx|html|css|sh))"
+    # The boundaries keep whole names: App.tsx is not App.ts, app.py.orig is
+    # not app.py, and a long run of path characters is scanned only once.
+    r"(?<![A-Za-z0-9_\-./\\])"
+    r"(?P<path>[A-Za-z0-9_\-./\\]+\.(?:md|txt|rst|yml|yaml|json|toml|ini|cfg|py|js|ts|tsx|jsx|html|css|sh))"
+    r"(?![A-Za-z0-9_\-]|\.[A-Za-z0-9])"
 )
+EXPLICIT_EXCERPTS_MAX_CHARS = 3600
 CODE_BLOCK_RE = re.compile(r"```(?P<lang>[A-Za-z0-9_+-]*)\n(?P<code>.*?)```", re.S)
 
 LOCAL_INTENT_RULES = [
@@ -721,7 +726,7 @@ INDENTATION_ERROR_RE = re.compile(
     r"(indentationerror|taberror|unexpected indent|unindent does not match any outer indentation level)",
     re.IGNORECASE,
 )
-TRACEBACK_FILE_RE = re.compile(r'File \"([^\"]+)\", line (\\d+)')
+TRACEBACK_FILE_RE = re.compile(r'File "([^"]+)", line (\d+)')
 MODULE_NOT_FOUND_RE = re.compile(r"ModuleNotFoundError: No module named ['\"]([^'\"]+)['\"]")
 NO_DATA_PROCESSED_RE = re.compile(
     r"(starting evaluation for\s*0 documents|total documents processed:\s*0|0 documents processed)",
@@ -1311,19 +1316,31 @@ def _read_text_file(path: str, max_bytes: int) -> Optional[str]:
         return None
 
 
+def _python_parses(text: str) -> bool:
+    try:
+        ast.parse(text)
+    except Exception:
+        return False
+    return True
+
+
 def _normalize_python_indentation(text: str) -> str:
-    lines = text.splitlines()
-    out: List[str] = []
-    for line in lines:
-        if not line:
-            out.append("")
-            continue
-        leading = re.match(r"^[\\t ]*", line)
-        prefix = leading.group(0) if leading else ""
-        body = line[len(prefix) :]
-        prefix = prefix.replace("\\t", " " * 4)
-        out.append(prefix + body.rstrip())
-    return "\n".join(out).rstrip() + "\n"
+    """Drop trailing blanks, and indent with spaces if the tabs do not parse.
+
+    Tabs in code that parses stay: they may be part of a string. A tab may
+    also arrive as the two characters ``\\t`` when a plan was escaped twice.
+    """
+
+    lines = [line if not line.strip(" ") else line.rstrip() for line in text.splitlines()]
+    normalized = "\n".join(lines).rstrip() + "\n"
+    if _python_parses(normalized):
+        return normalized
+    spaced = [
+        re.sub(r"^(?:\\t|[\t ])+", lambda lead: lead.group(0).replace("\\t", "\t").replace("\t", " " * 4), line)
+        for line in lines
+    ]
+    expanded = "\n".join(spaced).rstrip() + "\n"
+    return expanded if _python_parses(expanded) else normalized
 
 
 def _autopep8_format_text(text: str) -> Optional[str]:
@@ -1338,16 +1355,24 @@ def _autopep8_format_text(text: str) -> Optional[str]:
 
 
 def _normalize_python_file(path: str) -> bool:
+    """Repair the indentation of a file that does not parse.
+
+    The file is written only if the result parses, so a repair never turns
+    into a reformatting of working code.
+    """
+
     try:
-        with open(path, "r", encoding="utf-8", errors="ignore") as handle:
+        with open(path, "r", encoding="utf-8") as handle:
             original = handle.read()
     except Exception:
         return False
+    if _python_parses(original):
+        return False
     fixed = _normalize_python_indentation(original)
-    if fixed == original:
-        # Try autopep8 formatting if available and content is otherwise unchanged.
+    if not _python_parses(fixed):
+        # Try autopep8 formatting if available.
         fixed = _autopep8_format_text(fixed) or fixed
-        if fixed == original:
+        if not _python_parses(fixed):
             return False
     try:
         with open(path, "w", encoding="utf-8") as handle:
@@ -1357,12 +1382,20 @@ def _normalize_python_file(path: str) -> bool:
     return True
 
 
-def _extract_error_file_paths(output: str) -> List[str]:
+def _extract_indentation_error_paths(output: str) -> List[str]:
+    """Return the files that indentation errors are reported in.
+
+    A traceback names every file on the way to the error; the last one before
+    the error message is the file that does not parse.
+    """
+
+    text = output or ""
+    frames = list(TRACEBACK_FILE_RE.finditer(text))
     paths: List[str] = []
-    for match in TRACEBACK_FILE_RE.finditer(output or ""):
-        path = match.group(1)
-        if path:
-            paths.append(path)
+    for error in INDENTATION_ERROR_RE.finditer(text):
+        before = [frame.group(1) for frame in frames if frame.end() <= error.start()]
+        if before and before[-1] not in paths:
+            paths.append(before[-1])
     return paths
 
 
@@ -2363,7 +2396,7 @@ def _split_multi_requirements_line(line: str) -> Optional[List[str]]:
     if len(parts) <= 1:
         return None
     for part in parts:
-        if not re.match(r"^[A-Za-z0-9_.-]+(\\[[^\\]]+\\])?$", part):
+        if not re.match(r"^[A-Za-z0-9_.-]+(\[[^\]]+\])?$", part):
             return None
     return parts
 
@@ -5504,6 +5537,67 @@ def _collect_explicit_file_excerpts(
     return excerpts
 
 
+def _render_explicit_excerpts(
+    excerpts: List[Tuple[str, str]],
+    *,
+    max_chars: int = EXPLICIT_EXCERPTS_MAX_CHARS,
+) -> str:
+    """Render the files named in the requirements for the planner.
+
+    The files share the section, so each one is named and shows its start.
+    Only whole lines are kept, because the planner copies them into edits.
+    """
+
+    if not excerpts:
+        return ""
+    cut = "... (truncated)"
+    lines = ["Target file excerpts (use exact text for replace_in_file when editing existing files):"]
+    left = max_chars - len(lines[0])
+    for position, (path, excerpt) in enumerate(excerpts):
+        name = f"- {path}:"
+        share = left // (len(excerpts) - position)
+        shown = [name]
+        used = len(name) + 1
+        for line in excerpt.splitlines():
+            if used + len(line) + 1 > share - len(cut) - 1:
+                shown.append(cut)
+                used += len(cut) + 1
+                break
+            shown.append(line)
+            used += len(line) + 1
+        lines.extend(shown)
+        left -= used
+    return "\n".join(lines) + "\n\n"
+
+
+def _build_repo_index(
+    project_root: str,
+    *,
+    extra_ignored: Optional[List[str]] = None,
+    actions_log: List[str],
+) -> Optional[RepoIndex]:
+    """Index the repository for the planner; a failure is logged and leaves no index."""
+
+    try:
+        repo_index = RepoIndex.build(
+            project_root,
+            extra_ignored=extra_ignored,
+            max_files=_env_int("SOLVER_REPO_RAG_MAX_FILES", 300),
+            max_file_bytes=_env_int("SOLVER_REPO_RAG_MAX_BYTES", 200_000),
+        )
+    except Exception as exc:
+        note = f"Repo context index failed: {type(exc).__name__}: {exc}"
+        actions_log.append(note)
+        logger.warning(note)
+        return None
+    stats = repo_index.stats()
+    actions_log.append(
+        f"Repo context index built: {stats.get('file_count', 0)} files "
+        f"({stats.get('code_files', 0)} code)."
+    )
+    return repo_index
+
+
 def _extract_code_blocks(text: str) -> List[Dict[str, str]]:
     if not text:
         return []
@@ -5515,42 +5609,6 @@ def _extract_code_blocks(text: str) -> List[Dict[str, str]]:
             continue
         blocks.append({"lang": lang, "code": code, "pos": str(match.start())})
     return blocks
-
-
-def _extract_file_code_instructions(text: str, project_root: str) -> List[Dict[str, str]]:
-    if not text:
-        return []
-    lines = text.splitlines()
-    if not lines:
-        return []
-    instructions: List[Dict[str, str]] = []
-    for match in CODE_BLOCK_RE.finditer(text):
-        code = (match.group("code") or "").strip("\n")
-        if not code:
-            continue
-        start_line = text[: match.start()].count("\n")
-        context_lines = lines[max(0, start_line - 4): start_line]
-        path = ""
-        context = ""
-        for line in reversed(context_lines):
-            hit = FILE_PATH_RE.search(line or "")
-            if hit:
-                path = (hit.group("path") or "").strip().strip("`'\"")
-                context = line.strip()
-                break
-        if not path or not _is_relative_safe_path(path):
-            continue
-        abs_path = os.path.join(project_root, path)
-        exists = os.path.exists(abs_path)
-        context_lower = context.lower()
-        if any(word in context_lower for word in ("replace", "overwrite", "full file", "entire file")):
-            mode = "write"
-        elif any(word in context_lower for word in ("append", "add", "insert", "update")):
-            mode = "append"
-        else:
-            mode = "write" if not exists else "append"
-        instructions.append({"path": path, "code": code, "mode": mode})
-    return instructions
 
 
 def _classify_local_intent(source: RequirementSource, project_root: str) -> Dict[str, object]:
@@ -5592,9 +5650,9 @@ def _classify_local_intent(source: RequirementSource, project_root: str) -> Dict
             "paths": explicit_paths,
             "code_blocks": len(code_blocks),
         }
+    # File names do not raise the confidence: naming a file is no evidence for
+    # one of the built-in plans.
     confidence = min(1.0, best_score / 3.0)
-    if explicit_paths:
-        confidence = min(1.0, confidence + 0.2)
     if code_blocks:
         confidence = min(1.0, confidence + 0.2)
     if best_rule["id"] == "verification_only" and best_score >= 1:
@@ -6062,49 +6120,10 @@ console.log('counter smoke test passed');
         plan_steps.extend(verification_steps)
         summary_bits.append("local verification")
 
-    instructions = _extract_file_code_instructions(source.requirements_text or "", project_root)
-    if instructions and intent != "verification_only":
-        for instruction in instructions[:3]:
-            path = instruction.get("path")
-            code = instruction.get("code")
-            mode = instruction.get("mode", "append")
-            if not path or not code:
-                continue
-            step_type = "append_file" if mode == "append" else "write_file"
-            plan_steps.append(
-                {
-                    "type": step_type,
-                    "step": f"Apply provided content to {path}",
-                    "requirement_ids": (
-                        sorted(required_ids or set()) if len(required_ids or set()) == 1 else []
-                    ),
-                    "path": path,
-                    "content": code.rstrip() + "\n",
-                    "overwrite": mode == "write",
-                }
-            )
-        if instructions:
-            summary_bits.append("apply provided code blocks")
-
     if not plan_steps:
+        # Code blocks in the requirements are never written into files here.
+        # They often quote the code to change, so the planner reads them.
         return None
-
-    needs_verification = any(
-        os.path.splitext(step.get("path") or "")[1].lower() in CODE_FILE_EXTS
-        for step in plan_steps
-        if isinstance(step, dict)
-    )
-    if needs_verification and allow_run:
-        verification_steps = _select_verification_steps(
-            project_root,
-            lang_info,
-            workspace_root=workspace_root,
-            max_steps=2,
-        )
-        for step in verification_steps:
-            plan_steps.append(step)
-        if verification_steps:
-            summary_bits.append("auto verification")
 
     requirements = sorted(required_ids) if required_ids else []
     return {
@@ -8051,31 +8070,22 @@ def _build_indentation_recovery_steps(
     for failure in failures:
         stdout = failure.get("stdout") or ""
         stderr = failure.get("stderr") or ""
-        output = f"{stdout}\n{stderr}"
-        if not INDENTATION_ERROR_RE.search(output):
-            continue
-        affected_files.extend(_extract_error_file_paths(output))
+        affected_files.extend(_extract_indentation_error_paths(f"{stdout}\n{stderr}"))
     if not affected_files:
         return None
-    unique_files = []
-    seen = set()
-    for path in affected_files:
-        if path in seen:
-            continue
-        seen.add(path)
-        unique_files.append(path)
     normalized = 0
-    for path in unique_files:
+    for path in dict.fromkeys(affected_files):
         abs_path = _safe_path(project_root, path)
-        if not abs_path:
-            abs_path = _safe_path(project_root, os.path.join(project_root, path))
-        if not abs_path:
+        if not abs_path or _is_third_party_path(abs_path):
             continue
         if _normalize_python_file(abs_path):
             normalized += 1
             actions_log.append(f"Normalized indentation in: {abs_path}")
-    if normalized:
-        actions_log.append(f"Indentation auto-fix applied to {normalized} file(s).")
+    if not normalized:
+        # Nothing was repaired, so the same command would fail again. Leave
+        # the failure to the next recovery planner.
+        return None
+    actions_log.append(f"Indentation auto-fix applied to {normalized} file(s).")
     steps: List[Dict[str, object]] = []
     for failure in failures:
         command = failure.get("command")
@@ -11886,21 +11896,7 @@ def run_project_solver(
     repo_rag_enabled = _env_bool("SOLVER_REPO_RAG", True)
     repo_index: Optional[RepoIndex] = None
     if repo_rag_enabled:
-        try:
-            repo_index = RepoIndex.build(
-                project_root,
-                extra_ignored=extra_ignored,
-                max_files=_env_int("SOLVER_REPO_RAG_MAX_FILES", 300),
-                max_file_bytes=_env_int("SOLVER_REPO_RAG_MAX_BYTES", 200_000),
-            )
-            stats = repo_index.stats()
-            actions_log.append(
-                f"Repo context index built: {stats.get('file_count', 0)} files "
-                f"({stats.get('code_files', 0)} code)."
-            )
-        except Exception as exc:
-            actions_log.append(f"Repo context index failed: {exc}")
-            repo_index = None
+        repo_index = _build_repo_index(project_root, extra_ignored=extra_ignored, actions_log=actions_log)
 
     if not requirements_only:
         dataset_summary = _collect_dataset_summary(project_root, extra_ignored=extra_ignored)
@@ -12598,14 +12594,7 @@ def run_project_solver(
                 project_root,
                 extra_ignored=extra_ignored,
             )
-            explicit_section = ""
-            if explicit_excerpts:
-                explicit_lines = [
-                    "Target file excerpts (use exact text for replace_in_file when editing existing files):"
-                ]
-                for file_path, excerpt in explicit_excerpts:
-                    explicit_lines.append(f"- {file_path}:\n{excerpt}")
-                explicit_section = "\n".join(explicit_lines).strip() + "\n\n"
+            explicit_section = _render_explicit_excerpts(explicit_excerpts)
             replace_section = ""
             pending_replace_failures = replace_failures_by_source.get(source.path)
             if pending_replace_failures:
@@ -12837,7 +12826,7 @@ def run_project_solver(
                     name="explicit_excerpts",
                     content=explicit_section,
                     priority=82,
-                    max_chars=3600,
+                    max_chars=EXPLICIT_EXCERPTS_MAX_CHARS,
                 ),
                 PromptSection(
                     name="replace_failures",
