@@ -368,6 +368,12 @@ LOCAL_INTENT_RULES = [
             "styles.css",
             "app.js",
         ),
+        # One word of each group is needed. File names alone are not a request
+        # for a counter, and a counter can also be a function or a class.
+        "required_words": (
+            ("counter", "increment"),
+            ("button", "page", "app", "application", "website", "web", "browser", "html"),
+        ),
         "exclude": ("server-side", "database", "api"),
     },
     {
@@ -5571,6 +5577,8 @@ def _classify_local_intent(source: RequirementSource, project_root: str) -> Dict
             continue
         if any(ex in lowered for ex in rule.get("exclude") or []):
             continue
+        if not all(re.search(rf"\b(?:{'|'.join(words)})s?\b", lowered) for words in rule.get("required_words") or []):
+            continue
         score = float(len(matches))
         if score > best_score:
             best_score = score
@@ -5598,6 +5606,27 @@ def _classify_local_intent(source: RequirementSource, project_root: str) -> Dict
         "paths": explicit_paths,
         "code_blocks": len(code_blocks),
     }
+
+
+def _project_has_a_planned_file(project_root: str, plan_steps: List[Dict[str, object]]) -> bool:
+    """Whether the project already has a file named like one a built-in plan creates.
+
+    Built-in plans carry fixed content, so they are for projects that do not
+    have these files yet. A file of the same name in a subdirectory counts too:
+    the request is then about that file, not about a new one.
+    """
+
+    planned = {
+        os.path.basename(str(step.get("path") or "")).lower()
+        for step in plan_steps
+        if step.get("type") == "write_file"
+    }
+    ignored = _ignored_dirnames(None)
+    for walk_root, dirs, files in os.walk(project_root):
+        _filter_walk_dirs(walk_root, dirs, ignored)
+        if any(name.lower() in planned for name in files):
+            return True
+    return False
 
 
 def _build_local_plan_from_intent(
@@ -5742,7 +5771,7 @@ If verification fails, retain this workspace and inspect the Refiner job log
 and test output.  Correct only the isolated artifacts, rerun the required
 pytest command, and do not promote or roll out the result until it passes.
 """,
-                    "overwrite": True,
+                    "overwrite": False,
                 },
                 {
                     "type": "write_file",
@@ -5774,7 +5803,7 @@ def test_report_records_scope_and_limitations():
     assert "## Limitations" in report
     assert "does not modify an existing estate repository" in report
 """,
-                    "overwrite": True,
+                    "overwrite": False,
                 },
                 {
                     "type": "run_command",
@@ -5787,6 +5816,8 @@ def test_report_records_scope_and_limitations():
             ]
         )
         summary_bits.append("validated isolated artifacts")
+        if _project_has_a_planned_file(project_root, plan_steps):
+            return None
         return {
             "summary": f"Local plan ({', '.join(summary_bits)})",
             "requirements": requirement_refs,
@@ -5975,7 +6006,7 @@ console.log('counter smoke test passed');
                     ],
                     "path": path,
                     "content": content,
-                    "overwrite": True,
+                    "overwrite": False,
                 }
             )
         if allow_run:
@@ -6008,6 +6039,8 @@ console.log('counter smoke test passed');
                 ]
             )
         summary_bits.append("validated static browser behaviour")
+        if _project_has_a_planned_file(project_root, plan_steps):
+            return None
         return {
             "summary": f"Local plan ({', '.join(summary_bits)})",
             "requirements": requirement_refs,
