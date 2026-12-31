@@ -57,6 +57,7 @@ from refiner.web_research import (
 )
 from refiner.skills_engine import build_skill_context, format_skill_directives
 from refiner.refiner_ai_orchestration import build_workflow_provider, describe_provider, provider_log_summary
+from refiner.workflows.project_files import resolve_project_dir, usable_project_path
 from refiner.workflows.solver.agent_loop import run_agent_executor, solver_executor_mode
 from refiner.workflows.solver.verification import (
     pytest_targets_non_python,
@@ -10678,20 +10679,27 @@ def _requirements_specify_output_dir(requirements_text: str) -> bool:
 
 
 def _find_existing_output_dir_from_requirements(requirements_text: str, project_root: str) -> Optional[str]:
+    """Return a folder of the project that the requirements name, or None."""
+
     if not requirements_text:
         return None
-    # Absolute paths
-    abs_candidates = re.findall(r"(/[^\s'\"`]+)", requirements_text)
-    for candidate in abs_candidates:
-        if os.path.isdir(candidate):
-            return candidate
+
+    def _existing(candidate: str) -> Optional[str]:
+        if not os.path.isdir(os.path.join(project_root, candidate)):
+            return None
+        return resolve_project_dir(project_root, candidate)
+
+    # Absolute paths. The path starts a word: "src/app" does not name "/app".
+    for candidate in re.findall(r"(?<![\w.\-/~$}])(/[^\s'\"`]+)", requirements_text):
+        found = _existing(candidate)
+        if found:
+            return found
 
     # Relative path hints
-    rel_candidates = re.findall(r"(?:^|\s)(\.?\.?/[\w\-.\/]+)", requirements_text)
-    for candidate in rel_candidates:
-        candidate_path = os.path.abspath(os.path.join(project_root, candidate))
-        if os.path.isdir(candidate_path):
-            return candidate_path
+    for candidate in re.findall(r"(?:^|\s)(\.?\.?/[\w\-.\/]+)", requirements_text):
+        found = _existing(candidate)
+        if found:
+            return found
 
     # Token-based directory names
     lowered = requirements_text.lower()
@@ -10708,9 +10716,9 @@ def _find_existing_output_dir_from_requirements(requirements_text: str, project_
     ]
     for name in name_candidates:
         if name in lowered:
-            candidate_path = os.path.join(project_root, name)
-            if os.path.isdir(candidate_path):
-                return candidate_path
+            found = _existing(name)
+            if found:
+                return found
     return None
 
 
@@ -11751,8 +11759,12 @@ def run_project_solver(
         else:
             abs_workspace = os.path.abspath(os.path.join(project_root, project_output_dir))
             solver_workspace_within_project = _is_subpath(project_root, abs_workspace)
-            if not solver_workspace_within_project:
+            resolved_workspace = (
+                resolve_project_dir(project_root, abs_workspace) if solver_workspace_within_project else None
+            )
+            if not resolved_workspace:
                 raise ValueError("Relative project output dir must be inside the project root.")
+            abs_workspace = resolved_workspace
         solver_workspace = abs_workspace
         solver_workspace_rel = os.path.relpath(abs_workspace, project_root) if solver_workspace_within_project else abs_workspace
         if solver_workspace_within_project:
@@ -11818,9 +11830,11 @@ def run_project_solver(
             elif _requirements_specify_output_dir(requirements_material):
                 actions_log.append("Requirements specify output location; no solver workspace created.")
         if not solver_workspace_rel:
-            solver_workspace_rel = DEFAULT_SOLVER_OUTPUT_DIR
-            solver_workspace = os.path.join(project_root, solver_workspace_rel)
+            solver_workspace = usable_project_path(project_root, DEFAULT_SOLVER_OUTPUT_DIR)
+            solver_workspace_rel = os.path.relpath(solver_workspace, project_root)
             solver_workspace_within_project = True
+            if solver_workspace_rel != DEFAULT_SOLVER_OUTPUT_DIR:
+                extra_ignored.append(solver_workspace_rel)
 
     if solver_workspace and (output_dir_explicit or not _requirements_specify_output_dir(requirements_material)):
         prefer_workspace_new_files = True

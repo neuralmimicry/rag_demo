@@ -34,6 +34,7 @@ from refiner.language_detector import detect_languages
 from refiner.repo_context import RepoIndex
 from refiner.repo_context import DEFAULT_IGNORED_DIRS
 from refiner.runtime.git_safety import run_git
+from refiner.workflows.project_files import resolve_project_dir
 from refiner.workflows.solver.sandbox import build_command_env, run_bounded
 from refiner.runtime.env import in_refiner_job, job_user_secret, normalize_endpoint
 
@@ -1298,6 +1299,22 @@ def _approval_status(
     return False, approval_path or ""
 
 
+def _solver_output_dir(
+    configured: Any,
+    default: Optional[str],
+    *,
+    solver_root: str,
+    project_root: str,
+) -> Optional[str]:
+    """Return the configured output folder if it is in the project, else the default."""
+
+    path = str(configured or "").strip()
+    if not path:
+        return default
+    extra_roots = (project_root,) if os.path.isabs(path) else ()
+    return resolve_project_dir(solver_root, path, extra_roots=extra_roots) or default
+
+
 def _load_project_solution(path: str) -> Optional[Dict[str, Any]]:
     if not path:
         return None
@@ -1758,7 +1775,6 @@ def run_delivery_pipeline(
     solver_requirements_path = solver_cfg.get("requirements_path")
     solver_requirements_only = bool(solver_cfg.get("requirements_only", False))
     solver_use_workspace = bool(solver_cfg.get("use_workspace", True))
-    solver_project_output_dir = solver_cfg.get("project_output_dir") or project_output_dir
     solver_llm_provider = solver_cfg.get("llm_provider") or llm_provider
     solver_llm_model = solver_cfg.get("llm_model") or llm_model
     solver_fallback_provider = solver_cfg.get("fallback_llm_provider") or fallback_llm_provider
@@ -2208,7 +2224,12 @@ def run_delivery_pipeline(
                                         allow_run=solver_allow_run,
                                         max_steps=solver_max_steps,
                                         max_iterations=solver_max_iterations,
-                                        project_output_dir=solver_project_output_dir,
+                                        project_output_dir=_solver_output_dir(
+                                            solver_cfg.get("project_output_dir"),
+                                            project_output_dir,
+                                            solver_root=solver_root,
+                                            project_root=project_root,
+                                        ),
                                         codingagent=solver_codingagent,
                                         codingagent_fallback=solver_codingagent_fallback,
                                         codingagent_model=solver_codingagent_model,
