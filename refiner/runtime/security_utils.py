@@ -17,10 +17,12 @@ import logging
 import os
 import re
 import socket
+import string
 import time
 from dataclasses import dataclass
+from functools import partial
 from ipaddress import ip_address
-from typing import Dict, Iterable, List, Optional
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
@@ -36,13 +38,48 @@ _DEFAULT_REDACT_KEYS = [
     "KEY",
 ]
 
+# Names whose value is a secret in any case. ``key`` alone is not among them: a
+# cache key or an issue key is no secret. The names are looked up in a copy of the
+# text in small letters, which is far quicker than a search without case.
+_SECRET_NAME_RE = re.compile(
+    r"token|password|passwd|passphrase|secret(?:[_-]?key)?|api[_-]?key|access[_-]?key|private[_-]?key"
+)
+_SMALL_LETTERS = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+# A quoted value is taken with its spaces, also if the text was cut before the
+# closing quote. One of the groups holds the value.
+_QUOTED = r"""(?:"((?:[^"\\\n]|\\.)+)|'((?:[^'\\\n]|\\.)+)|\\+["']((?:[^"'\\\n]|\\+[^"'\\\n])+)"""
+_NO_VALUE = r"""(?:[=>]|\\*["']|(?i:null|none|true|false)(?![^\s,;)\]}"']))"""
+# The value has to follow the name (``token=``, ``"token": ``, ``\"token\":``), so
+# ``tokens=12``, ``max_tokens: 4096`` and ``token_count`` stay readable.
+_ASSIGNED_VALUE_RE = re.compile(
+    r"""(?:\\*["'])?\s*(?:=|:(?!:))[=>]*\s*""" + _QUOTED + rf"|(?!{_NO_VALUE})([^\s,;]+))"
+)
+# On a command line only a space follows (``--token abc``), or the next element of
+# a list (``'--token', 'abc'``). That counts only for a name with leading dashes.
+_OPTION_VALUE_RE = re.compile(r"""(?:[ \t]+|["'],[ \t]*)""" + _QUOTED + rf"|(?!--|{_NO_VALUE})(\S+))")
+_DASHES_RE = re.compile(r"(?<![\w-])-[\w-]*\Z")
+_LONGEST_OPTION = 60
+
+# In every pattern, group 1 stays and the rest is masked. No pattern may look past
+# the place where its next match can begin, or a long line takes very long.
+
+# Secrets by their place: a cookie header (to the end of the line), an Authorization
+# header, after the word bearer, and user:password@ in an address (up to the last @
+# before the path).
+_DEFAULT_PLACE_PATTERNS = [
+    r"""((?i:cookie)(?:\\*["'])?[ \t]*:[ \t]*)\S.*""",
+    r"""((?i:authorization)(?:\\*["'])?\s*[:=]\s*(?:\\*["'])?(?i:(?:basic|bearer|digest|token)[ \t]+)?)[^\s,;"'\\]+""",
+    r"((?i:\bbearer)[ \t]+)(?=[A-Za-z._~+/=-]*[0-9])[A-Za-z0-9._~+/=-]{20,}",
+    r"""(://[^\s/:@"'<>]*:)[^\s/"'<>]+(?=@)""",
+]
+
+# Secrets by their own form.
 _DEFAULT_SECRET_PATTERNS = [
     r"sk-[A-Za-z0-9]{16,}",
-    r"ghp_[A-Za-z0-9]{20,}",
-    r"gho_[A-Za-z0-9]{20,}",
     r"github_pat_[A-Za-z0-9_]{20,}",
     r"ya29\.[A-Za-z0-9\-_]+",
     r"AIza[0-9A-Za-z\-_]{20,}",
+    r"gh[oprsu]_[A-Za-z0-9][A-Za-z0-9_.-]{19,}",
 ]
 
 
@@ -51,59 +88,94 @@ def _split_csv(value: str) -> List[str]:
     return [item.strip() for item in value.split(",") if item and item.strip()]
 
 
-def _redaction_patterns() -> List[re.Pattern]:
-    """Compile redaction patterns from env overrides or secure defaults."""
-    patterns: List[str] = []
-    env_keys = _split_csv(os.getenv("REFINER_REDACT_KEYS", ""))
-    env_patterns = _split_csv(os.getenv("REFINER_REDACT_PATTERNS", ""))
-    keys = env_keys or _DEFAULT_REDACT_KEYS
-    for key in keys:
-        key = key.strip()
-        if not key:
-            continue
-        patterns.append(rf"({re.escape(key)}\s*[:=]\s*)([^\s,;]+)")
-    patterns.extend(env_patterns or _DEFAULT_SECRET_PATTERNS)
-    compiled: List[re.Pattern] = []
+def _rules(patterns: Iterable[str]) -> List[Callable[[str], str]]:
+    """One masking step for each pattern that compiles."""
+    rules: List[Callable[[str], str]] = []
     for pat in patterns:
         try:
-            compiled.append(re.compile(pat))
+            compiled = re.compile(pat)
         except re.error:
             continue
-    return compiled
+        rules.append(partial(compiled.sub, r"\1***" if compiled.groups else "***"))
+    return rules
 
 
-_REDACT_PATTERNS = _redaction_patterns()
+def _redact_named_values(text: str) -> str:
+    """Mask the value after each secret name."""
+    parts: List[str] = []
+    done = 0
+    for name in _SECRET_NAME_RE.finditer(text.translate(_SMALL_LETTERS)):
+        if name.start() < done:  # part of a value that is masked already
+            continue
+        value = _ASSIGNED_VALUE_RE.match(text, name.end())
+        if not value and _DASHES_RE.search(text[max(done, name.start() - _LONGEST_OPTION):name.start()]):
+            value = _OPTION_VALUE_RE.match(text, name.end())
+        if value:
+            parts += [text[done:value.start(value.lastindex)], "***"]
+            done = value.end()
+    return "".join(parts) + text[done:]
 
 
-def redact_text(text: str) -> str:
-    """Redact likely secret values from a free-form text string."""
+def _redaction_rules() -> Tuple[List[Callable[[str], str]], List[Callable[[str], str]]]:
+    """Build the masking steps from env overrides or secure defaults.
+
+    Returns all of them, and those for a text that may hold program code: there
+    ``token = read()`` is no secret, so only names in capitals and a secret's own
+    form count.
+    """
+    env_keys = _split_csv(os.getenv("REFINER_REDACT_KEYS", ""))
+    env_patterns = _split_csv(os.getenv("REFINER_REDACT_PATTERNS", ""))
+    names = _rules(rf"({re.escape(key)}\s*[:=]\s*)[^\s,;]+" for key in env_keys or _DEFAULT_REDACT_KEYS)
+    any_case = [] if env_keys else [_redact_named_values]
+    places = _rules([] if env_patterns else _DEFAULT_PLACE_PATTERNS)
+    forms = _rules(env_patterns or _DEFAULT_SECRET_PATTERNS)
+    # The places come first: "token: Bearer abc" has two words to mask.
+    return places + names + any_case + forms, names + forms
+
+
+_REDACT_RULES, _REDACT_CODE_RULES = _redaction_rules()
+
+
+def redact_text(text: str, *, code: bool = False) -> str:
+    """Redact likely secret values from a free-form text string.
+
+    ``code``: the text may hold program code that has to stay readable.
+    """
     if not text:
         return text
-    redacted = text
-    for pattern in _REDACT_PATTERNS:
-        redacted = pattern.sub(lambda m: m.group(1) + "***" if m.groups() else "***", redacted)
-    return redacted
+    for rule in _REDACT_CODE_RULES if code else _REDACT_RULES:
+        text = rule(text)
+    return text
 
 
 class RedactionFilter(logging.Filter):
-    """Logging filter that redacts secrets in message templates and arguments."""
+    """Logging filter that redacts secrets in the finished message."""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        """Apply in-place redaction and keep the record."""
+        """Apply in-place redaction and keep the record.
+
+        The message is put together first: a name in the template and its value
+        in the arguments belong together, and an argument can be an exception.
+        """
         try:
-            if isinstance(record.msg, str):
-                record.msg = redact_text(record.msg)
-            if record.args:
-                redacted_args = []
-                for arg in record.args:
-                    if isinstance(arg, str):
-                        redacted_args.append(redact_text(arg))
-                    else:
-                        redacted_args.append(arg)
-                record.args = tuple(redacted_args)
+            message = record.getMessage()
+            redacted = redact_text(message)
+            if redacted != message:
+                record.msg, record.args = redacted, ()
         except Exception:
-            pass
+            self._redact_parts(record)
         return True
+
+    @staticmethod
+    def _redact_parts(record: logging.LogRecord) -> None:
+        """The arguments do not fit the template. The handler reports that and
+        shows both, so each part is redacted by itself."""
+        try:
+            args = record.args if isinstance(record.args, tuple) else (record.args,)
+            record.args = tuple(redact_text(str(arg)) for arg in args)
+            record.msg = redact_text(str(record.msg))
+        except Exception:
+            record.msg, record.args = "log message left out: not readable", ()
 
 
 def attach_redaction_filter(logger_obj: Optional[logging.Logger] = None) -> None:
