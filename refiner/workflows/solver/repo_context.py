@@ -6,6 +6,8 @@ import ast
 import os
 import re
 
+from refiner.workflows.project_files import resolve_project_file
+
 
 DEFAULT_IGNORED_DIRS = {
     ".git",
@@ -142,7 +144,6 @@ class RepoIndex:
         if extra_ignored:
             ignored.update({p for p in extra_ignored if p})
         summaries: List[RepoFileSummary] = []
-        real_root = os.path.realpath(root)
         for dirpath, dirs, files in os.walk(root):
             dirs[:] = [d for d in dirs if d not in ignored]
             rel_dir = os.path.relpath(dirpath, root)
@@ -152,9 +153,8 @@ class RepoIndex:
                 rel_path = os.path.normpath(os.path.join(rel_dir, filename))
                 if rel_path.startswith(".."):
                     continue
-                abs_path = os.path.join(root, rel_path)
-                if not os.path.realpath(abs_path).startswith(real_root + os.sep):
-                    # A link that leads out of the repository is not part of it.
+                abs_path = resolve_project_file(root, rel_path)
+                if abs_path is None:
                     continue
                 try:
                     size = os.path.getsize(abs_path)
@@ -168,7 +168,7 @@ class RepoIndex:
                 text = _safe_read(abs_path, max_bytes=max_file_bytes)
                 if not text:
                     continue
-                symbols = _extract_symbols(abs_path, text)
+                symbols = _extract_symbols(rel_path, text)
                 excerpt_lines = [line.strip() for line in text.splitlines()[:8] if line.strip()]
                 excerpt = "\n".join(excerpt_lines[:4])
                 tokens = _tokenize(rel_path)

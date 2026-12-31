@@ -121,7 +121,9 @@ def test_a_config_of_the_project_keeps_its_folders_in_the_project(run, project, 
     assert report[reported] == str(project / default)
     assert _contents(elsewhere) == KEPT and os.listdir(elsewhere) == ["keep.txt"]
     lines = [record.getMessage() for record in caplog.records if record.name == project_files.logger.name]
-    assert len(lines) == 1 and str(elsewhere) not in lines[0]
+    name = "new" if value.startswith("{") else value
+    assert lines.count(f"Skipped {name!r}: it is not part of the project.") == 1
+    assert not any(str(elsewhere) in line for line in lines)
 
 
 @pytest.mark.parametrize("key", FOLDERS)

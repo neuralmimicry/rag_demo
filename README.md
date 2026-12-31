@@ -816,7 +816,8 @@ flowchart TD
 - Safety: commands only execute when `--delivery-run` is supplied; otherwise the pipeline is a dry-run plan.
 - Paths: the folders and files that a config names lie in the project, with links resolved; otherwise the default is used and one line is logged. A config that is given from outside the project on the command line may also name absolute paths elsewhere. A stage name is a single folder name.
 - Approvals: create `delivery_pipeline_output/approvals/<stage>.ok` (or set `approval_file` per stage) to unblock gated stages.
-- Optional solver integration: `--delivery-project-solution` overlays the solver workspace and records completion status in the report.
+- Optional solver integration: `--delivery-project-solution` overlays the solver workspace and records completion status in the report. A solver workspace outside the project is overlaid if it is also given with `--project-output-dir`.
+- Copies: a link that leads out of the project is not copied into a stage workspace; one line is logged.
 - Override: use `--delivery-allow-unfinished` to permit deploy stages on incomplete code for interim validation.
 - Interim stages: use `--delivery-enable-interim` to enable the optional `interim_deploy` + `interim_teardown` stages without editing the config.
 - Versioning: computed from git (or timestamp fallback) and optionally written to `delivery_pipeline_output/VERSION` when `versioning.write_file` is enabled.
@@ -1360,6 +1361,7 @@ Inputs
 - Captures short context excerpts to guide the LLM.
 - Processes requirement sources per file to avoid merging across documents unless explicitly requested.
 - Skips virtual environments and third-party package directories (even if the venv has a non-standard name).
+- Reads files of the project only. A link inside the project works; a link that leads out of it is skipped and logged.
 - Ignores edits inside virtualenvs or site-packages directories when applying plans.
 - If requirements do not specify an output location, the solver creates `project_solver_output` and instructs the LLM to place new environments or generated code there.
 - A folder that the requirements name is used if it exists in the project, with links resolved.
