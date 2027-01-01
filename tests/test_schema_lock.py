@@ -1,14 +1,18 @@
 """The schema step at start must not hold up other sessions that use the same tables.
 
 The tests with a database need ``REFINER_TEST_POSTGRES_DSN``, a disposable database;
-its ``public`` schema is wiped before every test.
+its ``public`` schema is wiped before every test, and its procedural language is removed,
+because the schema step has to do without one.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import sys
-from contextlib import contextmanager, nullcontext
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext, suppress
 from types import SimpleNamespace
 
 import pytest
@@ -16,15 +20,43 @@ import pytest
 from refiner.runtime import central_store
 
 
-def test_lock_timeout_is_set_before_the_first_step():
+def schema_step(column_is_there):
+    """What the schema step sends, in order, without a database."""
     done = []
-    conn = SimpleNamespace(execute=done.append, transaction=nullcontext)
-    store = SimpleNamespace(pool=SimpleNamespace(connection=lambda: nullcontext(conn)))
 
+    def execute(statement, values=None):
+        done.append(statement)
+        return SimpleNamespace(fetchone=lambda: (1,) if column_is_there else None)
+
+    conn = SimpleNamespace(execute=execute, transaction=nullcontext)
+    store = SimpleNamespace(pool=SimpleNamespace(connection=lambda: nullcontext(conn)))
     central_store.PostgresCentralStore.ensure_schema(store)
+    return done
+
+
+def test_lock_timeout_is_set_before_the_first_step():
+    done = schema_step(column_is_there=True)
 
     assert done[0] == "SET LOCAL lock_timeout = '5s'"
-    assert done[1:] == list(central_store.SCHEMA_STATEMENTS)
+    assert done[1].startswith("SELECT pg_advisory_xact_lock")
+    steps = list(central_store.SCHEMA_STATEMENTS)
+    assert done[2 : len(steps) + 2] == steps
+    looks = [" ".join(step.split()) for step in done[len(steps) + 2 :]]
+    assert looks and all(look.startswith("SELECT 1 FROM pg_attribute") for look in looks)
+
+
+def test_missing_column_is_the_last_step():
+    assert schema_step(column_is_there=False)[-1] == "ALTER TABLE nm_users ADD COLUMN IF NOT EXISTS issuer TEXT"
+
+
+def test_no_step_needs_a_procedural_language():
+    needs_one = re.compile(
+        r"^\s*(DO\b|CREATE\s+(OR\s+REPLACE\s+)?(FUNCTION|PROCEDURE|(CONSTRAINT\s+)?TRIGGER|EXTENSION)\b)|\bplpgsql\b",
+        re.IGNORECASE | re.MULTILINE,
+    )
+    assert needs_one.search("    DO $$ BEGIN END $$")
+
+    assert [step for step in schema_step(column_is_there=False) if needs_one.search(step)] == []
 
 
 @pytest.fixture
@@ -37,6 +69,7 @@ def database():
     with psycopg.connect(dsn, autocommit=True) as conn:
         conn.execute("DROP SCHEMA IF EXISTS public CASCADE")
         conn.execute("CREATE SCHEMA public")
+        conn.execute("DROP EXTENSION IF EXISTS plpgsql CASCADE")
         yield SimpleNamespace(dsn=dsn, conn=conn)
 
 
@@ -44,7 +77,8 @@ def with_statement_timeout(dsn):
     from psycopg.conninfo import make_conninfo
 
     # Without a lock timeout the step would wait for ever; this ends the test instead.
-    return make_conninfo(dsn, options="-c statement_timeout=4000")
+    # Far above the step's own limit: a slow machine must not look like a held lock.
+    return make_conninfo(dsn, options="-c statement_timeout=30000")
 
 
 @contextmanager
@@ -98,8 +132,7 @@ def test_start_does_not_wait_for_a_reader_when_the_column_is_there(database):
 def test_start_takes_no_exclusive_lock_when_the_column_is_there(database):
     with started(database) as store:
         with store.pool.connection() as conn, conn.transaction():
-            for statement in central_store.SCHEMA_STATEMENTS:
-                conn.execute(statement)
+            central_store.apply_schema(conn)
             held = conn.execute(
                 "SELECT DISTINCT mode FROM pg_locks WHERE relation = 'nm_users'::regclass AND pid = pg_backend_pid()"
             ).fetchall()
@@ -125,6 +158,31 @@ def test_start_gives_up_soon_when_the_column_is_missing(database, monkeypatch):
 
     with started(database):
         pass
+    assert has_issuer(database)
+
+
+def test_two_starts_at_the_same_moment_both_succeed(database, monkeypatch):
+    with started(database):
+        pass
+    database.conn.execute("ALTER TABLE nm_users DROP COLUMN issuer")
+    monkeypatch.setattr(central_store, "SCHEMA_LOCK_TIMEOUT", "20s")
+    both_are_here = threading.Barrier(2)
+    add_missing_column = central_store._add_missing_column
+
+    def add_when_both_are_here(*args):
+        # Never both, as long as they take turns. Then the first one goes on alone.
+        with suppress(threading.BrokenBarrierError):
+            both_are_here.wait(timeout=2)
+        add_missing_column(*args)
+
+    monkeypatch.setattr(central_store, "_add_missing_column", add_when_both_are_here)
+
+    def start(_number):
+        with started(database) as store:
+            return store.users.has_users()
+
+    with ThreadPoolExecutor(2) as pool:
+        assert list(pool.map(start, range(2))) == [False, False]
     assert has_issuer(database)
 
 

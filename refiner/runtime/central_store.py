@@ -32,6 +32,7 @@ LOGGER = logging.getLogger(__name__)
 DEFAULT_ACCESS_TOKEN_TTL_SECONDS = int(os.getenv("REFINER_ACCESS_TOKEN_TTL", "43200"))
 DEFAULT_SSO_TOKEN_TTL_SECONDS = int(os.getenv("REFINER_SSO_TTL", "300"))
 SCHEMA_LOCK_TIMEOUT = "5s"
+SCHEMA_TURN = int.from_bytes(b"nm_schem", "big")
 
 SCHEMA_STATEMENTS: Sequence[str] = (
     """
@@ -236,22 +237,38 @@ SCHEMA_STATEMENTS: Sequence[str] = (
     CREATE INDEX IF NOT EXISTS nm_session_rooms_job_updated_idx
         ON nm_session_rooms (job_id, updated_at DESC)
     """,
-    # A subject is unique only within its issuer, so the two are kept together.
-    # The look first is on purpose: ALTER TABLE takes the strongest lock on the
-    # table, even if the column is already there.
-    """
-    DO $$
-    BEGIN
-        IF NOT EXISTS (
-            SELECT 1 FROM pg_attribute
-            WHERE attrelid = 'nm_users'::regclass AND attname = 'issuer' AND NOT attisdropped
-        ) THEN
-            ALTER TABLE nm_users ADD COLUMN IF NOT EXISTS issuer TEXT;
-        END IF;
-    END
-    $$
-    """,
 ) + ASSISTANT_SCHEMA_STATEMENTS + RAG_SCHEMA_STATEMENTS
+
+
+def _add_missing_column(conn: Any, table: str, column: str, definition: str) -> None:
+    """Add a column only where it is missing.
+
+    The look first is on purpose: ``ALTER TABLE`` takes the strongest lock on
+    the table, even if the column is already there.
+    """
+    found = conn.execute(
+        "SELECT 1 FROM pg_attribute WHERE attrelid = %s::regclass AND attname = %s AND NOT attisdropped",
+        (table, column),
+    ).fetchone()
+    if not found:
+        # A start that does not take turns may have added it since the look.
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {definition}")
+
+
+def apply_schema(conn: Any) -> None:
+    """Bring the tables up to date, inside the caller's transaction.
+
+    Starts at the same moment take turns. Without that, each would hold the
+    table for its index steps and wait for the other one to add a column.
+
+    Plain SQL only: a step that has to look first does so here and not in a
+    ``DO`` block, which needs a procedural language in the database.
+    """
+    conn.execute("SELECT pg_advisory_xact_lock(%s)", (SCHEMA_TURN,))
+    for statement in SCHEMA_STATEMENTS:
+        conn.execute(statement)
+    # A subject is unique only within its issuer, so the two are kept together.
+    _add_missing_column(conn, "nm_users", "issuer", "TEXT")
 
 
 def _timestamp(value: Optional[dt.datetime]) -> Optional[str]:
@@ -431,8 +448,7 @@ class PostgresCentralStore:
                 # Queries of other sessions queue behind a step that waits for a
                 # lock. So it gives up soon, and the start tries again later.
                 conn.execute(f"SET LOCAL lock_timeout = '{SCHEMA_LOCK_TIMEOUT}'")
-                for statement in SCHEMA_STATEMENTS:
-                    conn.execute(statement)
+                apply_schema(conn)
 
     def bootstrap_from_env(self, default_user: str = "") -> None:
         raw = (os.getenv("REFINER_BOOTSTRAP_ACCESS_TOKENS") or "").strip()
