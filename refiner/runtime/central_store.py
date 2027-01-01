@@ -2106,9 +2106,10 @@ def create_central_store_from_env() -> Optional[PostgresCentralStore]:
             if attempt >= attempts:
                 raise
             LOGGER.warning(
-                "Postgres central store initialization attempt %s/%s failed: %s; retrying",
+                "Postgres central store initialization attempt %s/%s failed (%s): %s; retrying",
                 attempt,
                 attempts,
+                type(exc).__name__,
                 exc,
             )
             time.sleep(retry_delay * attempt)

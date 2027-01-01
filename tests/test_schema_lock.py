@@ -59,6 +59,28 @@ def test_no_step_needs_a_procedural_language():
     assert [step for step in schema_step(column_is_there=False) if needs_one.search(step)] == []
 
 
+@pytest.mark.parametrize("name", ["UndefinedObject", "InsufficientPrivilege", "LockNotAvailable", "PoolTimeout"])
+def test_a_failed_attempt_names_the_class_of_its_error(monkeypatch, caplog, name):
+    from psycopg import errors
+    from psycopg_pool import PoolTimeout
+
+    attempts = [PoolTimeout if name == "PoolTimeout" else getattr(errors, name)]
+
+    def open_store(*_args, **_kwargs):
+        if attempts:
+            raise attempts.pop()("(Other) text of the error")
+        return "store"
+
+    monkeypatch.setenv("REFINER_AUTH_DB_DSN", "dbname=unused")
+    monkeypatch.setattr(central_store, "PostgresCentralStore", open_store)
+    monkeypatch.setattr(central_store, "time", SimpleNamespace(sleep=lambda _seconds: None))
+
+    assert central_store.create_central_store_from_env() == "store"
+    assert caplog.messages == [
+        f"Postgres central store initialization attempt 1/6 failed ({name}): (Other) text of the error; retrying"
+    ]
+
+
 @pytest.fixture
 def database():
     dsn = os.getenv("REFINER_TEST_POSTGRES_DSN", "").strip()
