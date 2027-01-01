@@ -319,6 +319,7 @@ def test_push_targets_the_pinned_url_not_origin(tmp_path, monkeypatch):
         return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
 
     monkeypatch.setattr(manager, "_git_run", fake_git_run)
+    monkeypatch.setattr(manager, "_require_unchanged_workflows", lambda *args: None)
     monkeypatch.setattr(refiner_web, "check_push_branch", lambda branch, **kwargs: branch)
     manager._git_push(str(tmp_path), "refiner/feedface", "push-token", job)
 

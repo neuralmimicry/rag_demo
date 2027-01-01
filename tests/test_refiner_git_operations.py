@@ -171,7 +171,6 @@ def test_repo_finalization_uses_git_prefix_for_post_push_sha_lookup(monkeypatch)
     monkeypatch.setattr(manager, "_git_commit", lambda *args: None)
     monkeypatch.setattr(manager, "_git_push", lambda *args: None)
     monkeypatch.setattr(manager, "_get_github_token", lambda git_job: "test-token")
-    monkeypatch.setattr(manager, "_leave_out_workflow_files", lambda *args: [])
     monkeypatch.setattr(
         refiner_web,
         "verify_repository_builds",
@@ -210,6 +209,7 @@ def test_git_push_reuses_deterministic_restart_branch_with_lease(monkeypatch):
         return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
 
     monkeypatch.setattr(manager, "_git_run", fake_git_run)
+    monkeypatch.setattr(manager, "_require_unchanged_workflows", lambda *args: None)
     manager._git_push("/tmp/refiner-git-test/repo", "refiner/abcd1234", "test-token", job)
 
     assert commands == [
