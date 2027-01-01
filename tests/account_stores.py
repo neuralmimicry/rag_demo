@@ -1,7 +1,8 @@
 """Real, empty user stores for the account tests: the file store, and PostgreSQL on request.
 
 Set ``REFINER_TEST_POSTGRES_DSN`` to a disposable database to run the tests on
-PostgreSQL as well; its ``public`` schema is wiped before every test.
+PostgreSQL as well; its ``public`` schema is wiped before every test, and its
+procedural language is removed, because the schema has to do without one.
 """
 
 from __future__ import annotations
@@ -64,7 +65,6 @@ def open_accounts(kind, tmp_path):
         with pool.connection() as conn:
             conn.execute("DROP SCHEMA IF EXISTS public CASCADE")
             conn.execute("CREATE SCHEMA public")
-            for statement in central_store.SCHEMA_STATEMENTS:
-                if "TABLE IF NOT EXISTS nm_users (" in statement or "ALTER TABLE nm_users" in statement:
-                    conn.execute(statement)
+            conn.execute("DROP EXTENSION IF EXISTS plpgsql CASCADE")
+            central_store.apply_schema(conn)
         yield Accounts(central_store.PostgresUserStore(SimpleNamespace(pool=pool)), pool)
