@@ -400,6 +400,7 @@ def _push_fixture(monkeypatch, mgr, remote_sha="remote-sha"):
         return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
 
     monkeypatch.setattr(mgr, "_git_run", fake_git_run)
+    monkeypatch.setattr(mgr, "_require_unchanged_workflows", lambda *args: None)
     return commands
 
 

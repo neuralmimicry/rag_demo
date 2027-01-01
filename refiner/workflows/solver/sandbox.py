@@ -191,7 +191,16 @@ CODING_AGENT_STRIP_PREFIXES = (
     "BRAVE_",
     "TAVILY_",
 )
-CODING_AGENT_STRIP_NAMES = frozenset({"OPENCODE_SERVER_PASSWORD", "OPENCODE_SERVER_USERNAME"})
+CODING_AGENT_STRIP_NAMES = frozenset(
+    {
+        "OPENCODE_SERVER_PASSWORD",
+        "OPENCODE_SERVER_USERNAME",
+        # The server pushes a job's branch, after its own checks.
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "GITHUB_PAT",
+    }
+)
 
 
 def coding_agent_env(source: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
@@ -202,7 +211,8 @@ def coding_agent_env(source: Optional[Mapping[str, str]] = None) -> Dict[str, st
     shell commands chosen by a model inside the user's repository.  Start
     from the already allowlisted runner environment and drop the platform
     service credentials (Gail, Atlassian, search, Refiner settings) that only
-    the runner itself uses (REFINER-G02).
+    the runner itself uses (REFINER-G02), and the GitHub token: pushing is not
+    the agent's task.
     """
     src = dict(source if source is not None else os.environ)
     return {

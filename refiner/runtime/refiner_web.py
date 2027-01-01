@@ -730,8 +730,13 @@ JOB_META_FILENAME = "job.json"
 # the shared projects and workspace roots (REFINER-G01).  Ordinary users are
 # always confined to their own workspace root and their job's directories.
 JOB_EXTRA_ALLOWED_ROOTS = split_paths_env(os.getenv("REFINER_JOB_ALLOWED_ROOTS"))
-# GitHub's workflow folder in any spelling, from the top of the repository.
-WORKFLOW_FILES_PATHSPEC = ":(top,icase).github/workflows"
+# What GitHub runs from a pushed branch, in any spelling: its own folder at the
+# top of the repository, and the files that define an action, wherever they are.
+WORKFLOW_FILES_PATHSPECS = (
+    ":(top,icase).github",
+    ":(top,icase,glob)**/action.yml",
+    ":(top,icase,glob)**/action.yaml",
+)
 # Files in a job directory that hold server state.  The job editor must never
 # write them: the metadata file carries the signed trust stamp and the token
 # fields, and the events file feeds usage accounting.
@@ -8628,12 +8633,6 @@ class JobManager:
         self._git_config(workspace, author_name, author_email, job)
         self._git_add_all(workspace, job)
         token = self._get_github_token(job)
-        if self._leave_out_workflow_files(workspace, token, job):
-            staged = self._git_run(["git", "diff", "--cached", "--quiet"], workspace, job)
-            if staged.returncode == 0:
-                job.append_log("No other changes to push.")
-                job.repo_info["commit_sha"] = base_commit_sha or None
-                return
         self._git_commit(workspace, commit_message, job)
         self._git_push(workspace, branch, token, job)
         sha_result = self._git_run(["git", "rev-parse", "HEAD"], workspace, job)
@@ -9115,16 +9114,14 @@ class JobManager:
 
     # -- workflow files --------------------------------------------------
     #
-    # GitHub starts a pushed workflow by itself, so in the platform's own
-    # organisation, and wherever the platform's GitHub access is used, only
-    # administrators and service accounts add or change one.  Nothing else in
-    # ``.github`` is restricted: a local action or script starts nothing
-    # without a workflow.
+    # GitHub starts a workflow of a pushed branch by itself, with the actions
+    # and scripts beside it.  In the platform's own organisation, and wherever
+    # the platform's GitHub access is used, a job's branch therefore never
+    # changes one, whoever submitted the job.  A person makes such a change by
+    # hand.
 
     def _workflow_files_are_reserved(self, token: Optional[str], job: Job) -> bool:
         """Whether this job's push must leave the workflow files as they are."""
-        if is_privileged_trust(_job_trust(job)):
-            return False
         if token and token == _github_platform_token():
             return True
         info = job.repo_info if isinstance(getattr(job, "repo_info", None), dict) else {}
@@ -9156,58 +9153,50 @@ class JobManager:
         return base
 
     #: The check reads the objects themselves, not replacements for them or a
-    #: summary file in the workspace.
-    _REAL_OBJECTS = ("--no-replace-objects", "-c", "core.commitGraph=false")
-
-    def _leave_out_workflow_files(self, workspace: str, token: Optional[str], job: Job) -> List[str]:
-        """Take workflow files out of the commit; they stay in the workspace."""
-        if not self._workflow_files_are_reserved(token, job):
-            return []
-        base = self._workflow_base(job)
-        listed = self._workflow_check(
-            ["git", *self._REAL_OBJECTS, "diff", "--cached", "--name-only", "--no-renames", "-z", base, "--", WORKFLOW_FILES_PATHSPEC],
-            workspace,
-            job,
-        )
-        names = [name for name in listed.split("\0") if name]
-        if not names:
-            return []
-        self._workflow_check(
-            ["git", *self._REAL_OBJECTS, "reset", "-q", base, "--", WORKFLOW_FILES_PATHSPEC], workspace, job
-        )
-        more = f" and {len(names) - 20} more" if len(names) > 20 else ""
-        job.append_log(
-            f"Not pushed: {', '.join(names[:20])}{more}. Only an administrator can add or change files in "
-            ".github/workflows of this repository. The files stay in the job's workspace, and all other "
-            "changes are pushed."
-        )
-        return names
+    #: summary file in the workspace.  Unusual file names are printed quoted.
+    _REAL_OBJECTS = ("--no-replace-objects", "-c", "core.commitGraph=false", "-c", "core.quotePath=true")
 
     def _require_unchanged_workflows(self, workspace: str, commit: str, job: Job) -> None:
         """Refuse a push of ``commit`` that changes a workflow file, or did so on the way.
 
         The pushed files are compared with the commit the job started from,
-        and every commit since then counts too, in any spelling of the
-        folder.  A ``.github`` that is not a plain folder (a link, a
-        submodule) is refused as well.
+        and every commit since then counts too.  A link or a submodule in
+        place of GitHub's folders is refused as well: what it leads to is not
+        compared.
         """
         base = self._workflow_base(job)
         git = ["git", *self._REAL_OBJECTS]
+        reason = ""
         changed = self._workflow_check(
-            [*git, "diff", "--name-only", "--no-renames", "-z", base, commit, "--", WORKFLOW_FILES_PATHSPEC], workspace, job
-        ) or self._workflow_check(
-            [*git, "rev-list", "--full-history", "--max-count=1", f"{base}..{commit}", "--", WORKFLOW_FILES_PATHSPEC], workspace, job
-        )
-        entries = self._workflow_check([*git, "ls-tree", "-z", commit], workspace, job)
-        linked = False
-        for entry in entries.split("\0"):
-            kind, _, name = entry.partition("\t")
-            if name.lower() == ".github" and " tree " not in kind:
-                linked = True
-        if changed or linked:
+            [*git, "diff", "--name-only", "--no-renames", "--ignore-submodules=none", base, commit, "--", *WORKFLOW_FILES_PATHSPECS],
+            workspace,
+            job,
+        ).splitlines()
+        if changed:
+            more = f" and {len(changed) - 20} more" if len(changed) > 20 else ""
+            reason = f"this job changed {', '.join(changed[:20])}{more}"
+        elif self._workflow_check(
+            [*git, "rev-list", "--full-history", "--max-count=1", f"{base}..{commit}", "--", *WORKFLOW_FILES_PATHSPECS],
+            workspace,
+            job,
+        ):
+            reason = "an earlier commit of this job changed such a file"
+        else:
+            for entry in self._workflow_check([*git, "ls-tree", "-r", commit], workspace, job).splitlines():
+                kind, _, name = entry.partition("\t")
+                folders = name.strip('"').lower().split("/")
+                if (
+                    kind.startswith(("120000 ", "160000 "))
+                    and folders[0] == ".github"
+                    and (len(folders) == 1 or folders[1] in {"workflows", "actions"})
+                ):
+                    reason = f"{name} is a link or a submodule"
+                    break
+        if reason:
             raise ValueError(
-                "git push refused: only an administrator can add or change files in .github/workflows of this "
-                "repository. The job's files stay in its workspace."
+                f"git push refused: {reason}. A job's branch cannot change workflow files of this repository: "
+                "anything in .github, and action.yml files. Nothing was pushed, and the job's files stay in its workspace. "
+                "If the change is needed, a person makes it by hand."
             )
 
     def _git_push(self, workspace: str, branch: str, token: Optional[str], job: Job) -> None:

@@ -266,6 +266,12 @@ def test_coding_agents_do_not_get_platform_service_credentials():
     assert env == {"PATH": "/bin", "HOME": "/h", "CODEX_MODEL": "m"}
 
 
+def test_coding_agents_do_not_get_a_github_token():
+    """The server pushes a job's branch after its own checks; the agent has nothing to push with."""
+    names = ("GITHUB_TOKEN", "GH_TOKEN", "GITHUB_PAT", "REFINER_USER_SECRET__GITHUB_TOKEN")
+    assert sandbox.coding_agent_env({"PATH": "/bin", **{name: "own-access" for name in names}}) == {"PATH": "/bin"}
+
+
 # -- delivery pipeline -------------------------------------------------------
 
 

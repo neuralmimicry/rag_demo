@@ -297,20 +297,25 @@ Pushes are fast-forward only. There are two exceptions:
 
 ### Workflow files
 
-GitHub runs a pushed workflow by itself. Only privileged jobs therefore add or
-change files in `.github/workflows`:
+GitHub runs a workflow of a pushed branch by itself. A job's branch therefore
+cannot change workflow files, whoever submitted the job:
 
 - in repositories of `REFINER_FORK_ORG`, with any token;
 - in every repository the deployment token pushes to.
 
-An ordinary user's job leaves such files out of its commit and pushes its
-other changes. The files stay in the job's workspace, and the job log names
-them. The push itself is checked too: the pushed files and every commit since
-the clone, in any spelling of the folder. The commit that was checked is the
-one that is pushed, and if it cannot be checked, nothing is pushed. Other
-files in `.github` are not restricted, because they start nothing without a
-workflow. Repositories elsewhere, reached with the user's own token, are not
-affected.
+Workflow files are anything in `.github`, in any spelling, and files named
+`action.yml` or `action.yaml`, in any folder.
+
+New, changed, renamed and removed files count, and so does every commit since
+the clone. A link or a submodule in place of `.github`, or in
+`.github/workflows` or `.github/actions`, is refused too.
+
+Such a job fails before the push. Nothing of it is pushed, the job log names
+the files, and they stay in the job's workspace. If the change is needed, a
+person makes it by hand. The commit that was checked is the one that is
+pushed, and if it cannot be checked, nothing is pushed.
+
+Repositories elsewhere, reached with the user's own token, are not affected.
 
 ## Git the platform runs (REFINER-G04)
 
