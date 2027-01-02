@@ -228,6 +228,7 @@ JOB_RUNNER_ENV_NAMES = frozenset(
         "REFINER_BUILD_NUMBER",
         "REFINER_GIT_COMMIT",
         "REFINER_CAPABILITIES_REPORT_PATH",
+        "REFINER_STATE_DIR",
         "NM_AARNN_REPO_ROOT",
         "CODINGAGENT_MODE",
         # Jira statistics workflow knobs (no credentials).
@@ -582,6 +583,24 @@ def is_trusted_llm_endpoint(
     if not normalized:
         return False
     return normalized in trusted_llm_endpoints(provider, process_env=process_env, config_path=config_path)
+
+
+def state_path(name: str, env: Optional[Mapping[str, str]] = None) -> str:
+    """Where a cache, log or report with the relative ``name`` belongs.
+
+    That is ``REFINER_STATE_DIR`` when it is set, as in the container image,
+    where the code is not writable by the service.  Otherwise ``name`` stays
+    relative to the working directory.  An absolute path stays as it is.
+    """
+    source = env if env is not None else os.environ
+    base = str(source.get("REFINER_STATE_DIR") or "").strip()
+    if not base or not name:
+        return name
+    try:
+        os.makedirs(base, mode=0o700, exist_ok=True)
+    except OSError:
+        pass
+    return os.path.join(base, name)
 
 
 #: What a helper program of the server needs: where things are, the language,

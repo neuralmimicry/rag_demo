@@ -1252,7 +1252,7 @@ Refiner uses a small built-in skill list to guide prompts in the web assistant, 
 
 Setup (local file)
 1. Download `skills_index.json` from `https://github.com/sickn33/antigravity-awesome-skills` and place it at `data/antigravity_skills_index.json` (or any path you prefer).
-2. Set `REFINER_SKILLS_INDEX_PATH=/absolute/path/to/skills_index.json` if you did not use the default location.
+2. Set `REFINER_SKILLS_INDEX_PATH=/absolute/path/to/skills_index.json` if you did not use the default location. The container image sets it to `/tmp/refiner/state/skills`.
 
 Auto-detected clone locations (no env var needed)
 - `.agent/skills`, `.agents/skills`, `.claude/skills`, `.codex/skills`, `.cursor/skills`, `.gemini/skills`, `.kiro/skills`
@@ -1350,7 +1350,7 @@ refiner --topic-research req.txt --output report.md --debug --log-file my_resear
 
 - `--verbose` (-v): Enables INFO level status updates on the console.
 - `--debug` (-d): Enables detailed DEBUG level logging, including truncated LLM payloads and API interactions.
-- `--log-file`: Path to the file where all logs (up to DEBUG level) are saved (default: `refiner.log`).
+- `--log-file`: Path to the file where all logs (up to DEBUG level) are saved (default: `refiner.log`). With `REFINER_STATE_DIR` set, this and the other default files and caches go to that folder.
 - Status updates prefixed with `[*]` are shown on the console during long-running tasks like topic research.
 
 

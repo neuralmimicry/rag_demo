@@ -25,11 +25,12 @@ import requests
 
 from refiner.file_converter import FileConverter
 from refiner.llm_providers import LLMProvider, LLMQuotaError
+from refiner.runtime.env import state_path
 from refiner.security_utils import url_allowed
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_CACHE_ROOT = ".research_cache"
+DEFAULT_CACHE_ROOT = state_path(".research_cache")
 YOUTUBE_DEFAULT_LANGS = ("en", "en-US", "en-GB", "en-CA", "en-AU", "en-IN")
 YOUTUBE_PLAYER_RESPONSE_MARKERS = (
     "var ytInitialPlayerResponse = ",

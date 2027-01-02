@@ -261,6 +261,10 @@ environment or memory of these processes through `/proc`:
   way, it does so before it accepts requests.
 - **Job runners.** They do the same at that first line, because the server
   passes them `REFINER_PROCESS_NON_DUMPABLE=1`.
+- **The interpreter of both.** In the image the server and the runners start
+  from `REFINER_PYTHON`, an execute-only copy of the interpreter, so they are
+  closed from their start. Project commands use the ordinary `python`. The
+  image build checks this too.
 - **Server-side git.** See [Credentials](#credentials).
 
 `REFINER_PROCESS_NON_DUMPABLE=0` turns this off for the web server.
@@ -276,6 +280,19 @@ A program started in the container from outside (`podman exec`,
 environment. In a deployment that runs project commands, use the `backend`
 mode and HTTP probes. The `full` mode keeps its start script running beside
 the server.
+
+### Code closed to the service
+
+In the image the code below `/app` and the interpreter belong to root, and the
+service's user cannot write to them. The image build checks this as that user,
+and fails otherwise. The service writes to:
+
+- `REFINER_JOB_DIR` (`/app/job_data`): jobs, accounts and everything to keep.
+- `REFINER_STATE_DIR` (`/tmp/refiner/state`): caches, the skills catalog, and
+  reports and logs without a path of their own. They go with the container.
+- `REFINER_WORKSPACE_DIR`, `/tmp` and its home folder.
+
+Job commands run as the same user, so they can write to these folders too.
 
 ## GitHub (REFINER-G03)
 
@@ -415,6 +432,8 @@ A runner flag for one of these settings in `extra_args` (for example
 | `REFINER_COMMAND_ENV_PASSTHROUGH` | empty | Extra variables for project commands. Use it for non-secret toolchain settings only. |
 | `REFINER_JOB_PATH` | interpreter dir + `/usr/local/{cargo/,}bin`, `/usr/{s,}bin`, `/{s,}bin` | `PATH` for project commands |
 | `REFINER_USER_SOLVER_COMMAND_POLICY_MODE` | `strict` | Solver command policy for jobs from ordinary users (`strict` or `standard`) |
+| `REFINER_STATE_DIR` | empty; `/tmp/refiner/state` in the image | Folder for caches, reports and logs that are named without a path. Empty means the working directory. |
+| `REFINER_PYTHON` | the server's own interpreter; `/opt/venv/bin/python-service` in the image | Interpreter for the job runners, and in the image for the server |
 | `REFINER_PROCESS_NON_DUMPABLE` | `1` for the server and job runners | Set to `0` to allow core dumps and same-user `ptrace` of the server (debugging only) |
 | `SOLVER_COMMAND_MAX_TIMEOUT_SEC` | `1800` | Upper bound on any project command's timeout |
 | `SOLVER_COMMAND_RLIMITS` | `1` | Set to `0` to turn the resource-limit launcher off |
