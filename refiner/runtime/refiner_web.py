@@ -90,6 +90,7 @@ from refiner.runtime.llm_access import (
 from refiner.runtime.billing_outbox import (
     KIND_PAYMENT_CAPTURE,
     KIND_TOKEN_EVENT,
+    SENT_TYPES,
     BillingOutbox,
     new_request_id as _new_billing_request_id,
 )
@@ -799,6 +800,8 @@ BILLING_OUTBOX = BillingOutbox(
     base_backoff_sec=float(os.getenv("REFINER_BILLING_OUTBOX_BACKOFF_SEC", "30")),
     max_backoff_sec=float(os.getenv("REFINER_BILLING_OUTBOX_MAX_BACKOFF_SEC", "3600")),
     claim_ttl_sec=float(os.getenv("REFINER_BILLING_OUTBOX_CLAIM_TTL_SEC", "600")),
+    # Only a fixed key can still prove after a restart who wrote an event.
+    secret=os.getenv("REFINER_SECRET_KEY"),
 )
 BILLING_OUTBOX_REPLAY_SEC = max(0.0, float(os.getenv("REFINER_BILLING_OUTBOX_REPLAY_SEC", "30")))
 RAG_ALLOWED_ROOTS = [
@@ -10648,13 +10651,13 @@ def _replay_billing_outbox(limit: int = 100) -> Dict[str, int]:
     """Replay due outbox events once; returns counts by outcome."""
     result = BILLING_OUTBOX.replay(_deliver_billing_outbox_item, limit=limit)
     if METRICS_ENABLED:
-        for outcome in ("delivered", "duplicate", "failed"):
+        for outcome in ("delivered", "duplicate", "failed", "refused"):
             if result.get(outcome):
                 try:
                     BILLING_OUTBOX_REPLAYED.labels(outcome=outcome).inc(result[outcome])
                 except Exception:
                     pass
-    if result.get("delivered") or result.get("duplicate") or result.get("failed"):
+    if any(result.get(outcome) for outcome in ("delivered", "duplicate", "failed", "refused")):
         logger.info("billing outbox replay: %s", result)
     return result
 
@@ -10673,9 +10676,24 @@ def _billing_outbox_replay_loop() -> None:
 def _start_billing_outbox_replayer() -> Optional[threading.Thread]:
     if not _billing_enabled() or BILLING_OUTBOX_REPLAY_SEC <= 0:
         return None
+    if not os.getenv("REFINER_SECRET_KEY"):
+        logger.warning("REFINER_SECRET_KEY not set; waiting Billing events cannot be signed.")
     thread = threading.Thread(target=_billing_outbox_replay_loop, name="billing-outbox-replay", daemon=True)
     thread.start()
     return thread
+
+
+class BillingNotBooked(RuntimeError):
+    """Billing did not confirm a booking that somebody has to repeat."""
+
+
+@app.errorhandler(BillingNotBooked)
+def _billing_not_booked(_exc: BillingNotBooked) -> Any:
+    return jsonify({
+        "error": "billing_not_booked",
+        "details": "Billing did not confirm this booking, and Refiner recorded nothing. "
+        "Check the balance, then try again.",
+    }), 503
 
 
 def _record_token_event(
@@ -10719,6 +10737,10 @@ def _record_token_event(
                 "shortfall": 0,
             }
         except Exception as exc:
+            if entry_type not in SENT_TYPES:
+                # Only what jobs cause is sent later; whoever books this gets the error.
+                logger.error("billing %s %s failed and was not booked: %s", entry_type, request_id, type(exc).__name__)
+                raise BillingNotBooked(entry_type) from exc
             _enqueue_billing_outbox(
                 KIND_TOKEN_EVENT,
                 request_id,
@@ -17876,6 +17898,25 @@ def decide_refund(job_id: str, request_id: str) -> Response:
     max_refund = _refund_max_amount(job)
     if amount is not None and amount > max_refund:
         return jsonify({"error": "amount_exceeds_max", "max_refund": max_refund}), 400
+    if status in {"settled", "partial-refund"}:
+        if refund.get("settled_at"):
+            return jsonify({"error": "already_settled"}), 409
+        entry = _record_token_event(
+            "user",
+            job.owner,
+            "refund",
+            int(amount or 0),
+            {
+                "job_id": job.job_id,
+                "refund_id": request_id,
+                "decision": status,
+                "requested_amount": refund.get("requested_amount"),
+                "approved_amount": amount,
+                "admin": user,
+                "note": note,
+            },
+            request_id=_chain_request_id("refund", request_id),
+        )
     refund.setdefault("history", []).append(
         {
             "status": status,
@@ -17896,24 +17937,6 @@ def decide_refund(job_id: str, request_id: str) -> Response:
         "decided_at": _now_iso(),
     }
     if status in {"settled", "partial-refund"}:
-        if refund.get("settled_at"):
-            return jsonify({"error": "already_settled"}), 409
-        entry = _record_token_event(
-            "user",
-            job.owner,
-            "refund",
-            int(amount or 0),
-            {
-                "job_id": job.job_id,
-                "refund_id": request_id,
-                "decision": status,
-                "requested_amount": refund.get("requested_amount"),
-                "approved_amount": amount,
-                "admin": user,
-                "note": note,
-            },
-            request_id=_chain_request_id("refund", request_id),
-        )
         refund["settled_at"] = _now_iso()
         refund["ledger_entry"] = entry
     job.updated_at = _now_iso()

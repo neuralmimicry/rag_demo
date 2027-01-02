@@ -25,6 +25,12 @@ Design:
   into ``inflight/``.  Only one rename can win.  A claim older than
   ``claim_ttl_sec`` (a replica died mid-delivery) is moved back to
   ``pending/``.
+* **Signed and checked.**  With a fixed session key the outbox signs each file
+  as a whole and sends only files whose signature is right.  Independent of
+  that, it sends only the types in ``SENT_TYPES``.  Any other file is moved to
+  ``refused/`` and reported, never sent and never deleted.  What is sent is
+  what was checked: the file is read once.  Sending an older copy of a signed
+  event again has no effect, because its request id is known.
 * **Backoff.**  A failed delivery is retried with exponential backoff, from
   ``base_backoff_sec`` up to ``max_backoff_sec``.  Events are never dropped;
   :meth:`BillingOutbox.stats` reports the backlog for metrics and alerting.
@@ -35,16 +41,35 @@ function.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
+import logging
 import os
+import stat
 import threading
 import time
 import uuid
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from collections import Counter
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+
+from refiner.runtime.job_policy import record_is_signed, sign_record
+
+logger = logging.getLogger(__name__)
 
 KIND_TOKEN_EVENT = "token_event"
 KIND_PAYMENT_CAPTURE = "payment_capture"
+
+SIGNATURE_KEY = "signature"
+SIGNATURE_PURPOSE = "billing-event"
+
+#: The events that wait here: what jobs and captured payments cause.  Whoever
+#: makes any other booking gets an error instead and repeats it.
+SENT_TYPES = frozenset({"reserve", "release", "debit", KIND_PAYMENT_CAPTURE})
+
+#: The other types.  A report names only these and the types above, never text
+#: from a file.
+OTHER_TYPES = frozenset({"cashout", "grant", "refund", "sync", "topup"})
 
 #: Text in a Billing or nmchain error that means "this request id was
 #: already applied", which a replay treats as delivered.
@@ -61,6 +86,17 @@ def is_duplicate_error(exc: BaseException) -> bool:
     return any(marker in text for marker in DUPLICATE_MARKERS)
 
 
+def _event_type(data: Any) -> str:
+    """The type of an event for the rules above; "other" when it is none of them."""
+    kind = data.get("kind") if isinstance(data, dict) else None
+    if kind == KIND_PAYMENT_CAPTURE:
+        return KIND_PAYMENT_CAPTURE
+    args = data.get("args") if kind == KIND_TOKEN_EVENT else None
+    entry_type = args.get("entry_type") if isinstance(args, dict) else None
+    known = (SENT_TYPES | OTHER_TYPES) - {KIND_PAYMENT_CAPTURE}
+    return entry_type if isinstance(entry_type, str) and entry_type in known else "other"
+
+
 class BillingOutbox:
     """Directory-backed queue of Billing events awaiting delivery."""
 
@@ -72,11 +108,14 @@ class BillingOutbox:
         max_backoff_sec: float = 3600.0,
         claim_ttl_sec: float = 600.0,
         clock: Callable[[], float] = time.time,
+        secret: Union[str, bytes, None] = None,
     ):
         self.root = root
+        self._secret = secret
         self.pending_dir = os.path.join(root, "pending")
         self.inflight_dir = os.path.join(root, "inflight")
         self.tmp_dir = os.path.join(root, "tmp")
+        self.refused_dir = os.path.join(root, "refused")
         self.base_backoff_sec = max(1.0, float(base_backoff_sec))
         self.max_backoff_sec = max(self.base_backoff_sec, float(max_backoff_sec))
         self.claim_ttl_sec = max(30.0, float(claim_ttl_sec))
@@ -87,14 +126,16 @@ class BillingOutbox:
             "delivered_total": 0,
             "duplicate_total": 0,
             "failed_attempts_total": 0,
+            "refused_total": 0,
         }
+        self._refused: Counter = Counter()
         self._last_error = ""
         self._last_replay_at: Optional[float] = None
 
     # -- storage -----------------------------------------------------------
 
     def _ensure_dirs(self) -> None:
-        for path in (self.pending_dir, self.inflight_dir, self.tmp_dir):
+        for path in (self.pending_dir, self.inflight_dir, self.tmp_dir, self.refused_dir):
             os.makedirs(path, mode=0o700, exist_ok=True)
 
     @staticmethod
@@ -103,6 +144,9 @@ class BillingOutbox:
 
     def _write_tmp(self, record: Dict[str, Any]) -> str:
         self._ensure_dirs()
+        record = {name: value for name, value in record.items() if name != SIGNATURE_KEY}
+        if self._secret:
+            record[SIGNATURE_KEY] = sign_record(self._secret, SIGNATURE_PURPOSE, record)
         tmp_path = os.path.join(self.tmp_dir, f"{uuid.uuid4().hex}.tmp")
         fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
@@ -131,9 +175,36 @@ class BillingOutbox:
             os.close(fd)
 
     def _exists(self, name: str) -> bool:
-        if os.path.exists(os.path.join(self.pending_dir, name)):
-            return True
-        return os.path.exists(os.path.join(self.inflight_dir, name))
+        for directory in (self.pending_dir, self.inflight_dir):
+            path = os.path.join(directory, name)
+            if os.path.exists(path):
+                self._load(path)  # a file that is never sent makes room
+                if os.path.exists(path):
+                    return True
+        return False
+
+    def _refuse(self, path: str, data: Any, reason: str) -> None:
+        """Set a file aside that must not be sent, and remember why."""
+        try:
+            self._ensure_dirs()
+            os.rename(path, os.path.join(self.refused_dir, f"{os.path.basename(path)}.{uuid.uuid4().hex}"))
+        except OSError:
+            return
+        with self._lock:
+            self._counters["refused_total"] += 1
+            self._refused[f"{_event_type(data)}, {reason}"] += 1
+
+    def _report_refused(self) -> int:
+        with self._lock:
+            refused, self._refused = self._refused, Counter()
+        count = sum(refused.values())
+        if count:
+            logger.error(
+                "billing outbox: %s waiting event(s) were set aside and not sent: %s",
+                count,
+                "; ".join(f"{number} x {what}" for what, number in sorted(refused.items())),
+            )
+        return count
 
     # -- public API ----------------------------------------------------------
 
@@ -180,19 +251,47 @@ class BillingOutbox:
         for name in names:
             path = os.path.join(self.inflight_dir, name)
             try:
-                if now - os.path.getmtime(path) < self.claim_ttl_sec:
+                if now - os.lstat(path).st_mtime < self.claim_ttl_sec:
                     continue
                 os.rename(path, os.path.join(self.pending_dir, name))
             except OSError:
                 continue
 
-    def _load(self, path: str) -> Optional[Dict[str, Any]]:
+    def _read(self, path: str) -> Tuple[Any, str]:
+        """The content of one file, and why it must not be sent ("" when it may)."""
         try:
-            with open(path, "r", encoding="utf-8") as handle:
-                data = json.load(handle)
-            return data if isinstance(data, dict) else None
-        except (OSError, ValueError):
+            handle = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError as exc:
+            if exc.errno in {errno.ELOOP, errno.EACCES, errno.ENXIO}:
+                return None, "no plain file"
+            raise
+        if not stat.S_ISREG(os.fstat(handle).st_mode):
+            os.close(handle)
+            return None, "no plain file"
+        with os.fdopen(handle, "rb") as stream:
+            try:
+                data = json.loads(stream.read())
+            except (ValueError, RecursionError):
+                data = None
+        if not isinstance(data, dict):
+            return None, "damaged"
+        signature = data.pop(SIGNATURE_KEY, None)
+        if self._secret and not record_is_signed(self._secret, SIGNATURE_PURPOSE, data, signature):
+            return data, "no valid signature"
+        if _event_type(data) not in SENT_TYPES:
+            return data, "a type that never waits"
+        return data, ""
+
+    def _load(self, path: str) -> Optional[Dict[str, Any]]:
+        """One event that may be sent, or ``None``; a file that may not is set aside."""
+        try:
+            data, reason = self._read(path)
+        except OSError:
             return None
+        if reason:
+            self._refuse(path, data, reason)
+            return None
+        return data
 
     def _due(self) -> List[Tuple[float, str]]:
         now = self._clock()
@@ -218,7 +317,7 @@ class BillingOutbox:
         ``deliver(kind, args)`` must raise on failure.  An error that says
         the request id was already processed counts as delivered.
         """
-        result = {"delivered": 0, "duplicate": 0, "failed": 0, "skipped": 0}
+        result = {"delivered": 0, "duplicate": 0, "failed": 0, "skipped": 0, "refused": 0}
         if not os.path.isdir(self.pending_dir):
             return result
         self._ensure_dirs()
@@ -274,6 +373,7 @@ class BillingOutbox:
             with self._lock:
                 self._counters["failed_attempts_total"] += 1
                 self._last_error = error_text
+        result["refused"] = self._report_refused()
         with self._lock:
             self._last_replay_at = self._clock()
         return result
@@ -290,14 +390,21 @@ class BillingOutbox:
                 continue
             pending += len(names)
             for name in names:
-                record = self._load(os.path.join(directory, name))
-                if record and record.get("created_at") is not None:
+                try:
+                    record, reason = self._read(os.path.join(directory, name))
+                except OSError:
+                    continue
+                if not reason and record.get("created_at") is not None:
                     created = float(record["created_at"])
                     oldest = created if oldest is None else min(oldest, created)
         try:
             inflight = len([n for n in os.listdir(self.inflight_dir) if n.endswith(".json")])
         except FileNotFoundError:
             inflight = 0
+        try:
+            refused = len(os.listdir(self.refused_dir))
+        except FileNotFoundError:
+            refused = 0
         with self._lock:
             counters = dict(self._counters)
             last_error = self._last_error
@@ -305,6 +412,7 @@ class BillingOutbox:
         return {
             "pending": pending,
             "inflight": inflight,
+            "refused": refused,
             "oldest_age_seconds": round(now - oldest, 3) if oldest is not None else 0.0,
             "last_error": last_error,
             "last_replay_at": last_replay_at,
@@ -317,6 +425,7 @@ __all__ = [
     "DUPLICATE_MARKERS",
     "KIND_PAYMENT_CAPTURE",
     "KIND_TOKEN_EVENT",
+    "SENT_TYPES",
     "is_duplicate_error",
     "new_request_id",
 ]
