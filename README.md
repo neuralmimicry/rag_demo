@@ -411,10 +411,10 @@ Notes:
   - `REFINER_CHAIN_APP_ID=refiner`
 - When `REFINER_CHAIN_API_BASE` is configured, Refiner mirrors successful local/OIDC/SSO logins to `nmchain` and routes token top-up, grant, cashout, refund, reservation, release, debit, and sync writes through the chain-backed ledger.
 - When `REFINER_BILLING_API_BASE` is configured, Refiner proxies browser token routes and Billing Intelligence dashboard routes to Billing and uses Billing's internal account/event/payment APIs for service-side accounting.
-- When a Billing write fails, Refiner records the event in its local ledger, as before, so the request is not blocked.
-  - It also queues the event in a durable outbox, `<REFINER_JOB_DIR>/billing_outbox`, which all replicas share on the job-data volume.
-  - The event covers token reserves, releases, debits, grants and payment captures.
+- When a Billing write fails for a reserve, release, debit or captured payment, Refiner records the event in its local ledger, as before, so the request is not blocked. Any other booking (grant, top-up, refund, cash-out, balance sync) ends with HTTP 503 `billing_not_booked`: Refiner records nothing, and the caller checks the balance and repeats it.
+  - Refiner also queues the event in a durable outbox, `<REFINER_JOB_DIR>/billing_outbox`, which all replicas share on the job-data volume.
   - A background replayer sends each queued event to Billing with the same `request_id` it first used. nmchain answers "already processed" for a request it has already applied, and the replayer counts that as delivered. Each event is therefore charged at most once.
+  - Waiting events are signed with `REFINER_SECRET_KEY` and checked before they are sent. One that does not pass is moved to `billing_outbox/refused`, counted and reported in the log by event type, and never sent. Check it, then enter it in Billing by hand. Let the outbox run empty before you change `REFINER_SECRET_KEY`.
   - Settings:
     - `REFINER_BILLING_OUTBOX_REPLAY_SEC` (default `30`; `0` turns the replayer off);
     - `REFINER_BILLING_OUTBOX_BACKOFF_SEC` (default `30`) and `REFINER_BILLING_OUTBOX_MAX_BACKOFF_SEC` (default `3600`), the exponential retry delay;
@@ -422,7 +422,7 @@ Notes:
     - `REFINER_BILLING_OUTBOX_DIR`, which moves the outbox elsewhere.
   - Monitoring:
     - Prometheus: `refiner_billing_outbox_pending`, `refiner_billing_outbox_oldest_age_seconds`, `refiner_billing_outbox_enqueued_total{kind}` and `refiner_billing_outbox_replayed_total{outcome}`.
-    - The same backlog appears in `GET /api/admin/stats` under `billing_outbox`.
+    - The same backlog appears in `GET /api/admin/stats` under `billing_outbox`, with the number of files in `refused`.
     - Alert when `oldest_age_seconds` keeps growing.
 
 ### AMES proxy (AARNN Morphoelectrical Synthesis)

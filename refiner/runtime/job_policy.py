@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import os
 import re
 import shlex
@@ -173,6 +174,26 @@ def sign_job_value(
     that repository") so a later read can tell it was not edited on disk."""
     message = f"refiner-job-value:v1\n{purpose}\n{job_id}\n{owner}\n{value}".encode("utf-8")
     return hmac.new(_secret_bytes(secret), message, hashlib.sha256).hexdigest()
+
+
+def sign_record(secret: Union[str, bytes, None], purpose: str, record: Mapping[str, Any]) -> str:
+    """HMAC over a whole JSON record, in the form it reads back from its file."""
+    plain = json.loads(json.dumps(record))
+    text = json.dumps(plain, sort_keys=True, separators=(",", ":"))
+    message = f"refiner-record:v1\n{purpose}\n{text}".encode("utf-8")
+    return hmac.new(_secret_bytes(secret), message, hashlib.sha256).hexdigest()
+
+
+def record_is_signed(
+    secret: Union[str, bytes, None], purpose: str, record: Mapping[str, Any], signature: Any
+) -> bool:
+    """Whether the server itself wrote this record. Never true without a secret."""
+    if not secret:
+        return False
+    try:
+        return hmac.compare_digest(signature, sign_record(secret, purpose, record))
+    except (ValueError, TypeError, RecursionError):  # not a signature, or not a record
+        return False
 
 
 def strip_reserved_payload_keys(payload: MutableMapping[str, Any]) -> None:

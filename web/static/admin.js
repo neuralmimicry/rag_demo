@@ -1755,7 +1755,8 @@ function renderTeams() {
           body: JSON.stringify({ action: 'grant', token_amount: amount }),
         });
         if (!res.ok) {
-          setStatus(messageEl, 'Token grant failed.', true);
+          const data = await res.json().catch(() => ({}));
+          setStatus(messageEl, data.details || 'Token grant failed.', true);
           return;
         }
         setStatus(messageEl, 'Tokens granted.');
