@@ -103,39 +103,15 @@ class FakeJobStore:
 
 
 @pytest.mark.skipif(not HAS_REAL_FLASK, reason="Flask-backed Refiner tests require a real Flask runtime")
-def test_postgres_todo_store_backfills_legacy_file_and_roundtrips(tmp_path):
-    legacy = refiner_web.TodoStore(str(tmp_path / "legacy"), claim_ttl_sec=300, retention_days=0)
-    item = legacy.add_item(
-        "alice",
-        "Backfill existing metadata into the central todo store",
-        source="manual",
-        device="web",
-        defer_until_idle=False,
-    )
-
+def test_postgres_todo_store_roundtrips(tmp_path):
     documents = FakeTodoDocuments()
-    migrated = refiner_web.PostgresTodoStore(
-        str(tmp_path / "legacy"),
-        documents,
-        claim_ttl_sec=300,
-        retention_days=0,
-    )
-    loaded = migrated.get_item("alice", item["id"])
-
-    assert loaded is not None
-    assert loaded["text"].startswith("Backfill existing metadata")
+    store = refiner_web.PostgresTodoStore(str(tmp_path / "todos"), documents, claim_ttl_sec=300, retention_days=0)
+    item = store.add_item("alice", "Keep this thought", source="manual", device="web", defer_until_idle=False)
     assert documents.docs["alice"]["items"][0]["id"] == item["id"]
 
-    replay = refiner_web.PostgresTodoStore(
-        str(tmp_path / "empty"),
-        documents,
-        claim_ttl_sec=300,
-        retention_days=0,
-    )
-    replayed = replay.get_item("alice", item["id"])
-
-    assert replayed is not None
-    assert replayed["id"] == item["id"]
+    other = refiner_web.PostgresTodoStore(str(tmp_path / "other"), documents, claim_ttl_sec=300, retention_days=0)
+    assert other.get_item("alice", item["id"])["text"].startswith("Keep this thought")
+    assert list((tmp_path / "todos").iterdir()) == []
 
 
 @pytest.mark.skipif(not HAS_REAL_FLASK, reason="Flask-backed Refiner tests require a real Flask runtime")
