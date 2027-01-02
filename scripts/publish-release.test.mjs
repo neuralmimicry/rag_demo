@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { publishRelease, resolveImageDigest } from './publish-release.mjs';
+import { failureText, publishRelease, resolveImageDigest } from './publish-release.mjs';
 
 const sha = 'a'.repeat(40);
 const file = { name: 'refiner.deb', bytes: Buffer.from('qualified package') };
@@ -183,4 +183,40 @@ test('an incomplete or falsely labelled index cannot pass publication verificati
   for (const f of [indexFixture(['amd64']), indexFixture(['amd64', 'amd64']), indexFixture(undefined, true)]) {
     await assert.rejects(resolveImageDigest(f.options));
   }
+});
+test('a failure names the steps and their status, and nothing else', async () => {
+  const f = fixture({ absent: true });
+  const answer = f.config.fetchImpl;
+  const answers = [];
+  await assert.rejects(publishRelease({ ...f.config, answers, fetchImpl: async (url, init) => {
+    if (init.method === 'POST' && url.endsWith('/releases')) return new Response('private answer', { status: 502 });
+    return answer(url, init);
+  } }), /creation outcome is unresolved/);
+  assert.deepEqual(answers.slice(-3), ['read tag: HTTP 200', 'create release: HTTP 502', 'read release: HTTP 404']);
+  const text = failureText(answers);
+  assert.match(text, /create release: HTTP 502, read release: HTTP 404$/);
+  assert.doesNotMatch(text, /fixture-private-token|private answer|https?:|neuralmimicry|aaaaaaa|refiner\.deb/);
+});
+test('a tag that cannot be read back is named', async () => {
+  const f = fixture({ absent: true });
+  const answer = f.config.fetchImpl;
+  const answers = [];
+  await assert.rejects(publishRelease({ ...f.config, answers, fetchImpl: async (url, init) =>
+    url.includes('/git/ref/tags/') ? new Response('', { status: 404 }) : answer(url, init) }), /tag creation outcome/);
+  assert.deepEqual(answers, ['read tag: HTTP 404', 'read release: HTTP 404', 'create tag: HTTP 201', 'read tag: HTTP 404']);
+});
+test('a request without an answer shows no error text', async () => {
+  const answers = [];
+  const late = Object.assign(Error('address and token'), { name: 'TimeoutError' });
+  for (const error of [late, TypeError('address and token')]) {
+    await assert.rejects(publishRelease({ ...fixture().config, answers, fetchImpl: async () => { throw error; } }));
+  }
+  assert.match(failureText(answers), /Last answers: read tag: no answer in time, read tag: no answer$/);
+  assert.match(failureText([]), /stopped before the first request$/);
+});
+test('the image check names its steps', async () => {
+  const answers = [];
+  await assert.rejects(resolveImageDigest({ image: 'ghcr.io/neuralmimicry/refiner:x', sha, username: 'u', password: 'p',
+    answers, fetchImpl: async () => new Response('private answer', { status: 403 }) }), /credential scope/);
+  assert.deepEqual(answers, ['registry sign-in: HTTP 403']);
 });

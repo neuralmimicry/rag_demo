@@ -211,6 +211,7 @@ from refiner.refiner_central_store import (
     PostgresScheduleDocumentStore,
     PostgresSessionRoomStore,
     PostgresTodoDocumentStore,
+    central_store_dsn_from_env,
     create_central_store_from_env,
     same_external_identity,
 )
@@ -4261,6 +4262,42 @@ class ScheduleStore:
             return self._update_item_locked(data, schedule_id, _mutate)
 
 
+class StoreUnavailable(RuntimeError):
+    """The database did not answer.  Files are never used in its place."""
+
+
+class _UnopenedDatabase:
+    """Stands for a configured database that could not be opened at the start."""
+
+    def __getattr__(self, name: str) -> Callable[..., Any]:
+        def call(*_args: Any, **_kwargs: Any) -> Any:
+            raise ConnectionError("the database was not opened")
+
+        return call
+
+
+def _database_documents(name: str) -> Optional[Any]:
+    """One store of the configured database, or ``None`` when none is configured."""
+    if CENTRAL_STORE is not None:
+        return getattr(CENTRAL_STORE, name)
+    return _UnopenedDatabase() if central_store_dsn_from_env() else None
+
+
+def _count_files(root: str) -> int:
+    try:
+        return sum(1 for name in os.listdir(root) if name.endswith(".json"))
+    except OSError:
+        return 0
+
+
+def _from_database(what: str, call: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    try:
+        return call(*args, **kwargs)
+    except Exception as exc:
+        logger.warning("%s: the database did not answer (%s)", what, type(exc).__name__)
+        raise StoreUnavailable(what) from exc
+
+
 class PostgresTodoStore(TodoStore):
     """Todo store that persists Thought Inbox metadata in the central Postgres store."""
 
@@ -4276,31 +4313,11 @@ class PostgresTodoStore(TodoStore):
         self.document_store = document_store
 
     def _load(self, user: str) -> Dict[str, Any]:
-        cleaned = str(user or "").strip()
-        if cleaned:
-            try:
-                data = self.document_store.load_user(cleaned)
-                if isinstance(data, dict):
-                    return data
-            except Exception as exc:
-                logger.debug("todo metadata load fell back to disk for %s: %s", cleaned, exc)
-        data = super()._load(user)
-        if cleaned and (os.path.exists(self._path(user)) or data.get("items")):
-            try:
-                self.document_store.write_user(cleaned, data)
-            except Exception as exc:
-                logger.debug("todo metadata backfill skipped for %s: %s", cleaned, exc)
-        return data
+        data = _from_database("to-dos", self.document_store.load_user, str(user or "").strip())
+        return data if isinstance(data, dict) else {"version": 2, "items": []}
 
     def _write(self, user: str, data: Dict[str, Any]) -> None:
-        cleaned = str(user or "").strip()
-        if cleaned:
-            try:
-                self.document_store.write_user(cleaned, data)
-                return
-            except Exception as exc:
-                logger.warning("todo metadata write fell back to disk for %s: %s", cleaned, exc)
-        super()._write(user, data)
+        _from_database("to-dos", self.document_store.write_user, str(user or "").strip(), data)
 
 
 class PostgresScheduleStore(ScheduleStore):
@@ -4317,27 +4334,11 @@ class PostgresScheduleStore(ScheduleStore):
         self.document_store = document_store
 
     def _load(self) -> Dict[str, Any]:
-        try:
-            data = self.document_store.load()
-            if isinstance(data, dict):
-                return data
-        except Exception as exc:
-            logger.debug("schedule metadata load fell back to disk: %s", exc)
-        data = super()._load()
-        if os.path.exists(self.path) or data.get("items"):
-            try:
-                self.document_store.write(data)
-            except Exception as exc:
-                logger.debug("schedule metadata backfill skipped: %s", exc)
-        return data
+        data = _from_database("schedules", self.document_store.load)
+        return data if isinstance(data, dict) else {"version": 1, "items": []}
 
     def _write(self, data: Dict[str, Any]) -> None:
-        try:
-            self.document_store.write(data)
-            return
-        except Exception as exc:
-            logger.warning("schedule metadata write fell back to disk: %s", exc)
-        super()._write(data)
+        _from_database("schedules", self.document_store.write, data)
 
 
 class SessionHistoryStore:
@@ -4470,62 +4471,18 @@ class PostgresSessionHistoryStore(SessionHistoryStore):
         self.room_store = room_store
 
     def load(self, room_id: str) -> Optional[Dict[str, Any]]:
-        cleaned = str(room_id or "").strip()
-        if cleaned:
-            try:
-                data = self.room_store.load_room(cleaned)
-                if isinstance(data, dict):
-                    return data
-            except Exception as exc:
-                logger.debug("session history load fell back to disk for %s: %s", cleaned, exc)
-        data = super().load(room_id)
-        if cleaned and data:
-            try:
-                self.room_store.write_room(cleaned, data)
-            except Exception as exc:
-                logger.debug("session history backfill skipped for %s: %s", cleaned, exc)
-        return data
+        data = _from_database("session rooms", self.room_store.load_room, str(room_id or "").strip())
+        return data if isinstance(data, dict) else None
 
     def write(self, room_id: str, data: Dict[str, Any]) -> None:
-        cleaned = str(room_id or "").strip()
-        if cleaned:
-            try:
-                self.room_store.write_room(cleaned, data)
-                return
-            except Exception as exc:
-                logger.warning("session history write fell back to disk for %s: %s", cleaned, exc)
-        super().write(room_id, data)
+        _from_database("session rooms", self.room_store.write_room, str(room_id or "").strip(), data)
 
     def persist_snapshot(self, room_id: str, snapshot: Dict[str, Any]) -> None:
-        cleaned = str(room_id or "").strip()
-        if cleaned and isinstance(snapshot, dict):
-            try:
-                self.room_store.persist_snapshot(cleaned, snapshot)
-                return
-            except Exception as exc:
-                logger.warning("session snapshot write fell back to disk for %s: %s", cleaned, exc)
-        super().persist_snapshot(room_id, snapshot)
+        if str(room_id or "").strip() and isinstance(snapshot, dict):
+            _from_database("session rooms", self.room_store.persist_snapshot, str(room_id).strip(), snapshot)
 
     def list_rooms(self, limit: int = 50, tail: int = 5) -> List[Dict[str, Any]]:
-        try:
-            rooms = self.room_store.list_rooms(limit=limit, tail=tail)
-            if rooms:
-                return rooms
-        except Exception as exc:
-            logger.debug("session room listing fell back to disk: %s", exc)
-        rooms = super().list_rooms(limit=limit, tail=tail)
-        for room in rooms:
-            room_id = str(room.get("room_id") or "").strip()
-            if not room_id:
-                continue
-            data = super().load(room_id)
-            if not data:
-                continue
-            try:
-                self.room_store.write_room(room_id, data)
-            except Exception as exc:
-                logger.debug("session history room backfill skipped for %s: %s", room_id, exc)
-        return rooms
+        return _from_database("session rooms", self.room_store.list_rooms, limit=limit, tail=tail)
 
 
 class WorkspaceSession:
@@ -4573,7 +4530,10 @@ class WorkspaceSession:
         }
         if detail:
             payload["detail"] = detail
-        session_history.append_event(self.room_id, payload)
+        try:
+            session_history.append_event(self.room_id, payload)
+        except StoreUnavailable:
+            pass  # already logged; the room itself goes on, as with the snapshot below
 
     def _persist_snapshot(self, snapshot: Optional[Dict[str, Any]] = None) -> None:
         try:
@@ -6559,6 +6519,8 @@ class TodoScheduler:
         while not self._stop_event.is_set():
             try:
                 self.run_once()
+            except StoreUnavailable:
+                pass  # already logged; the next round asks again
             except Exception:
                 logger.exception("TODO scheduler cycle failed")
             self._stop_event.wait(self.poll_sec)
@@ -9567,24 +9529,32 @@ token_ledger = CENTRAL_STORE.user_ledger if CENTRAL_STORE is not None else Token
 team_token_ledger = CENTRAL_STORE.team_ledger if CENTRAL_STORE is not None else TokenLedger(TEAM_LEDGER_ROOT)
 rag_store = RagStore(RAG_STORE_ROOT)
 mcp_store = PostgresMCPServerStore(CENTRAL_STORE.pool) if CENTRAL_STORE is not None else MCPServerStore(MCP_STORE_ROOT)
+_room_documents, _todo_documents, _schedule_documents = map(
+    _database_documents, ("session_rooms", "todo_documents", "schedule_documents")
+)
 session_history = (
-    PostgresSessionHistoryStore(SESSIONS_ROOT, CENTRAL_STORE.session_rooms)
-    if CENTRAL_STORE is not None
+    PostgresSessionHistoryStore(SESSIONS_ROOT, _room_documents)
+    if _room_documents is not None
     else SessionHistoryStore(SESSIONS_ROOT)
 )
 session_store = SessionStore()
 voice_token_store = CENTRAL_STORE.voice_tokens if CENTRAL_STORE is not None else VoiceTokenStore(VOICE_TOKEN_PATH)
 todo_store = (
-    PostgresTodoStore(TODO_ROOT, CENTRAL_STORE.todo_documents)
-    if CENTRAL_STORE is not None
+    PostgresTodoStore(TODO_ROOT, _todo_documents)
+    if _todo_documents is not None
     else TodoStore(TODO_ROOT)
 )
 schedule_store = (
-    PostgresScheduleStore(SCHEDULE_ROOT, CENTRAL_STORE.schedule_documents)
-    if CENTRAL_STORE is not None
+    PostgresScheduleStore(SCHEDULE_ROOT, _schedule_documents)
+    if _schedule_documents is not None
     else ScheduleStore(SCHEDULE_ROOT)
 )
 subtask_manager = SubtaskManager()
+if _todo_documents is not None:
+    logger.info(
+        "files that are not used with a database: to-dos %s, schedules %s, session rooms %s",
+        *(_count_files(root) for root in (TODO_ROOT, SCHEDULE_ROOT, SESSIONS_ROOT)),
+    )
 todo_scheduler = TodoScheduler(
     schedule_store=schedule_store,
     todo_store=todo_store,
@@ -10681,6 +10651,14 @@ def _start_billing_outbox_replayer() -> Optional[threading.Thread]:
     thread = threading.Thread(target=_billing_outbox_replay_loop, name="billing-outbox-replay", daemon=True)
     thread.start()
     return thread
+
+
+@app.errorhandler(StoreUnavailable)
+def _store_unavailable(_exc: StoreUnavailable) -> Any:
+    return jsonify({
+        "error": "store_unavailable",
+        "details": "Refiner's database did not answer, so this may not be saved. Please check and try again.",
+    }), 503
 
 
 class BillingNotBooked(RuntimeError):

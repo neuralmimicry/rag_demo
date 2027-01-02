@@ -163,6 +163,8 @@ When `REFINER_CUSTOMERS_API_BASE` is configured, the auth/profile/voice-token ro
 
 When Refiner is running on the shared Continuum stack, job-scoped `token_usage` and `llm_request` events are still mirrored into each job's `events.jsonl` artifact under the NFS-backed job workspace, while aggregated provider latency/success telemetry is rolled up hourly in the shared Postgres control-plane store. Admin operators can inspect the recent aggregate through `GET /api/admin/stats` under the `llm_request_telemetry` field.
 
+With a database, to-dos, schedules and session rooms are read from the database only. If it does not answer, these pages return HTTP 503 `store_unavailable`.
+
 ## RAG + MCP integrations
 Refiner now includes lightweight RAG indexing (for unstructured documents) and MCP connectivity (for structured, action-oriented external systems).
 
