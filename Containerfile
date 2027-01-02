@@ -301,18 +301,20 @@ RUN set -eux; \
     mkdir -p "${REFINER_JOB_DIR}" /tmp/refiner; \
     rm -rf /var/lib/apt/lists/*
 
-# Server-side git carries a job's push credential while that job's commands
-# run as the same user.  The kernel starts a program this user cannot read
-# as non-dumpable, so its /proc environment, file descriptors and memory are
-# closed to other processes of the user (REFINER-G04).  Only ELF binaries
-# change; git's shell and Perl helpers must stay readable to run.
+# Two programs hold what a job's commands, which run as the same user, must
+# not read: tini, process 1, keeps the container's environment, and
+# server-side git carries a job's push credential.  The kernel starts a
+# program this user cannot read as non-dumpable, so its /proc environment,
+# file descriptors and memory are closed to other processes of the user
+# (REFINER-G04).  Only ELF binaries change; git's shell and Perl helpers must
+# stay readable to run.
 RUN set -eux; \
-    for f in /usr/bin/git /usr/lib/git-core/*; do \
+    for f in /usr/bin/tini /usr/bin/git /usr/lib/git-core/*; do \
         if [ -f "$f" ] && [ ! -L "$f" ] && [ "$(head -c 4 "$f" | tail -c 3)" = "ELF" ]; then \
             chmod 0711 "$f"; \
         fi; \
     done; \
-    stat -c '%a %n' /usr/bin/git /usr/lib/git-core/git-remote-http
+    stat -c '%a %n' /usr/bin/tini /usr/bin/git /usr/lib/git-core/git-remote-http
 
 COPY --from=builder /opt/venv /opt/venv
 COPY --from=builder /src ${APP_HOME}
@@ -333,6 +335,9 @@ EXPOSE 5001 8080
 VOLUME ["/app/job_data"]
 
 USER ${APP_UID}:${APP_GID}
+
+# The build fails if the service's own user could read process 1's environment.
+RUN sh /app/container/check-init-environment.sh /usr/bin/tini --
 
 # Health check the local API endpoint. The long start period allows for slower
 # first starts on CPU-only or constrained single-node environments.

@@ -101,9 +101,11 @@ environment. It gets only the following:
   `REFINER_JOB_PATH`, and `REFINER_JOB_USER_SECRET_NAMES` (the names that came
   from the user).
 
-Nothing else reaches the runner. In particular it does not get the session
-secret, the auth database credentials, the deployment `GITHUB_TOKEN`, or the
-Customers, Billing, nmchain, Conductor, bootstrap and managed-IDE tokens.
+Nothing else is in the runner's environment. In particular it does not get the
+session secret, the auth database credentials, the deployment `GITHUB_TOKEN`,
+or the Customers, Billing, nmchain, Conductor, bootstrap and managed-IDE
+tokens. The processes that hold them are closed to it; see
+[Processes closed to job commands](#processes-closed-to-job-commands).
 
 ### User secrets in jobs
 
@@ -246,12 +248,34 @@ job:
   runner then holds it. Otherwise the gate uses the user's own GitHub token,
   or no token.
 
-### Non-dumpable processes
+### Processes closed to job commands
 
-The web server always marks itself non-dumpable on Linux, unless you set
-`REFINER_PROCESS_NON_DUMPABLE=0`. Job runners do the same, because the server
-passes them `REFINER_PROCESS_NON_DUMPABLE=1`. Commands running as the same OS
-user then cannot read those processes' environment or memory through `/proc`.
+Job commands run as the same OS user as the service. They cannot read the
+environment or memory of these processes through `/proc`:
+
+- **Process 1 of the image.** `tini` keeps the container's environment. Its
+  binary is execute-only (mode `0711`), so the kernel starts it non-dumpable.
+  The image build checks this as the service's user, and fails otherwise.
+- **The web server.** In the image's `backend` mode it marks itself
+  non-dumpable at the first line of the `refiner` package. Started in another
+  way, it does so before it accepts requests.
+- **Job runners.** They do the same at that first line, because the server
+  passes them `REFINER_PROCESS_NON_DUMPABLE=1`.
+- **Server-side git.** See [Credentials](#credentials).
+
+`REFINER_PROCESS_NON_DUMPABLE=0` turns this off for the web server.
+
+Other programs the server starts get only the variables they need: `PATH`,
+`HOME`, `TMPDIR`, the language, the time zone and the GPU selection. This
+covers the GPU query and the speech commands (`REFINER_STT_COMMAND`,
+`REFINER_STT_PREPROCESS_COMMAND`). Speech commands also get `STT_*`, `NMSTT_*`
+and `WHISPER_*`, except names that look like a credential.
+
+A program started in the container from outside (`podman exec`,
+`kubectl exec`, a health check that runs a command) gets the container's whole
+environment. In a deployment that runs project commands, use the `backend`
+mode and HTTP probes. The `full` mode keeps its start script running beside
+the server.
 
 ## GitHub (REFINER-G03)
 
@@ -391,7 +415,7 @@ A runner flag for one of these settings in `extra_args` (for example
 | `REFINER_COMMAND_ENV_PASSTHROUGH` | empty | Extra variables for project commands. Use it for non-secret toolchain settings only. |
 | `REFINER_JOB_PATH` | interpreter dir + `/usr/local/{cargo/,}bin`, `/usr/{s,}bin`, `/{s,}bin` | `PATH` for project commands |
 | `REFINER_USER_SOLVER_COMMAND_POLICY_MODE` | `strict` | Solver command policy for jobs from ordinary users (`strict` or `standard`) |
-| `REFINER_PROCESS_NON_DUMPABLE` | `1` for the server and job runners | Set to `0` to allow core dumps and same-user `ptrace` (debugging only) |
+| `REFINER_PROCESS_NON_DUMPABLE` | `1` for the server and job runners | Set to `0` to allow core dumps and same-user `ptrace` of the server (debugging only) |
 | `SOLVER_COMMAND_MAX_TIMEOUT_SEC` | `1800` | Upper bound on any project command's timeout |
 | `SOLVER_COMMAND_RLIMITS` | `1` | Set to `0` to turn the resource-limit launcher off |
 | `SOLVER_COMMAND_RLIMIT_CPU_SEC` | `1800` | CPU seconds per command (`0` means no limit) |

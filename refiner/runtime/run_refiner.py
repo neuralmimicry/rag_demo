@@ -1000,7 +1000,9 @@ def run(argv: Optional[List[str]] = None) -> int:
 
     # The web server sets REFINER_PROCESS_NON_DUMPABLE=1 for job runners so
     # the commands this run starts cannot read its environment through /proc
-    # (REFINER-G02).  Plain CLI use keeps the default (dumpable).
+    # (REFINER-G02).  The package does this at its first line already; here it
+    # covers a caller that set the variable later.  Plain CLI use keeps the
+    # default (dumpable).
     from refiner.runtime.env import set_process_non_dumpable
 
     set_process_non_dumpable(default=False)

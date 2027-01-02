@@ -10,6 +10,13 @@ from importlib import import_module
 import sys
 from types import ModuleType
 
+from refiner.runtime.env import set_process_non_dumpable
+
+# Before anything else is imported: the server and the job runners are started
+# with REFINER_PROCESS_NON_DUMPABLE=1, and the commands of other jobs run as the
+# same OS user.  Without that setting nothing changes here.
+set_process_non_dumpable(default=False)
+
 
 _MAIN_EXPORTS = (
     "analyze_issue_transitions",

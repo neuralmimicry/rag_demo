@@ -50,6 +50,8 @@ echo "Refiner: GPU detection=${gpu_status} source=${gpu_source}"
 
 case "$mode" in
   backend)
+    # Hidden from a job's commands from the first line of the package on.
+    export REFINER_PROCESS_NON_DUMPABLE="${REFINER_PROCESS_NON_DUMPABLE:-1}"
     exec python -m "$BACKEND_MODULE" "$@"
     ;;
   frontend)
