@@ -584,6 +584,53 @@ def is_trusted_llm_endpoint(
     return normalized in trusted_llm_endpoints(provider, process_env=process_env, config_path=config_path)
 
 
+#: What a helper program of the server needs: where things are, the language,
+#: and which GPU to look at.
+HELPER_ENV_NAMES = (
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "LANG",
+    "LANGUAGE",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LC_MESSAGES",
+    "TZ",
+    "LD_LIBRARY_PATH",
+    "CUDA_DEVICE_ORDER",
+    "CUDA_VISIBLE_DEVICES",
+    "NVIDIA_DRIVER_CAPABILITIES",
+    "NVIDIA_VISIBLE_DEVICES",
+)
+#: Settings of an operator's speech command (``REFINER_STT_COMMAND``).
+SPEECH_ENV_PREFIXES = ("STT_", "NMSTT_", "WHISPER_")
+_SECRET_NAME_PARTS = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "KEY", "CREDENTIAL", "DSN")
+
+
+def helper_process_env(
+    process_env: Optional[Mapping[str, str]] = None,
+    *,
+    prefixes: tuple = (),
+) -> dict[str, str]:
+    """The environment for a helper program the server starts itself.
+
+    Such a program (a GPU query, a speech command) runs as the same OS user as
+    the commands of a job, so it gets only what it needs: the names in
+    :data:`HELPER_ENV_NAMES` and those that start with ``prefixes``, without
+    names that look like a credential.
+    """
+    source = process_env if process_env is not None else os.environ
+    selected: dict[str, str] = {}
+    for name, value in source.items():
+        if name in HELPER_ENV_NAMES:
+            selected[name] = str(value)
+        elif prefixes and name.startswith(tuple(prefixes)):
+            if not any(part in name.upper() for part in _SECRET_NAME_PARTS):
+                selected[name] = str(value)
+    selected.setdefault("PATH", os.defpath)
+    return selected
+
+
 _PR_SET_DUMPABLE = 4
 
 

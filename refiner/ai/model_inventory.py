@@ -27,6 +27,8 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import requests
 
+from refiner.runtime.env import helper_process_env
+
 
 logger = logging.getLogger(__name__)
 
@@ -639,6 +641,7 @@ def host_resource_snapshot(model_store_path: Optional[str] = None) -> Dict[str, 
                     capture_output=True,
                     text=True,
                     timeout=3.0,
+                    env=helper_process_env(),
                 )
                 if result.returncode == 0:
                     total_mb = 0

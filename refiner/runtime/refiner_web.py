@@ -93,7 +93,7 @@ from refiner.runtime.billing_outbox import (
     BillingOutbox,
     new_request_id as _new_billing_request_id,
 )
-from refiner.runtime.env import set_process_non_dumpable
+from refiner.runtime.env import SPEECH_ENV_PREFIXES, helper_process_env, set_process_non_dumpable
 from refiner.runtime.git_safety import (
     GitWorkspaceError,
     auth_config,
@@ -12766,6 +12766,11 @@ def _build_command(command: str, args_template: str, **kwargs: str) -> List[str]
     return [command] + formatted
 
 
+def _speech_env() -> Dict[str, str]:
+    """The environment of the operator's speech commands."""
+    return helper_process_env(prefixes=SPEECH_ENV_PREFIXES)
+
+
 def _run_preprocess(input_path: str) -> Tuple[str, Optional[str]]:
     if STT_BACKEND == "server" and not STT_SERVER_PREPROCESS:
         return input_path, None
@@ -12777,7 +12782,7 @@ def _run_preprocess(input_path: str) -> Tuple[str, Optional[str]]:
     output_path = f"{input_path}{ext}"
     cmd = _build_command(STT_PREPROCESS_COMMAND, STT_PREPROCESS_ARGS, input=input_path, output=output_path)
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=STT_TIMEOUT)
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=STT_TIMEOUT, env=_speech_env())
     except Exception:
         return input_path, "stt_preprocess_failed"
     if result.returncode != 0:
@@ -12816,7 +12821,7 @@ def _run_stt_command(audio_path: str, lang: str, prompt_hint: Optional[str] = No
         return None, "stt_not_configured"
     cmd = _build_command(STT_COMMAND, STT_ARGS, audio=audio_path, lang=lang, prompt=prompt_hint or "")
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=STT_TIMEOUT)
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=STT_TIMEOUT, env=_speech_env())
     except Exception:
         return None, "stt_command_failed"
     if result.returncode != 0:
