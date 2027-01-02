@@ -52,7 +52,7 @@ case "$mode" in
   backend)
     # Hidden from a job's commands from the first line of the package on.
     export REFINER_PROCESS_NON_DUMPABLE="${REFINER_PROCESS_NON_DUMPABLE:-1}"
-    exec python -m "$BACKEND_MODULE" "$@"
+    exec "${REFINER_PYTHON:-python}" -m "$BACKEND_MODULE" "$@"
     ;;
   frontend)
     exec python -m "$FRONTEND_MODULE" "$@"
@@ -69,6 +69,8 @@ case "$mode" in
     ;;
   smoke)
     if [ -f refiner/refiner_web.py ] && [ -f refiner/run_refiner.py ]; then
+      # The code folder is not writable, so the compiled files go elsewhere.
+      export PYTHONPYCACHEPREFIX="${PYTHONPYCACHEPREFIX:-${TMPDIR:-/tmp}/refiner-pycache}"
       exec python -m py_compile refiner/refiner_web.py refiner/run_refiner.py "$@"
     fi
     exec python -c 'from refiner import refiner_web, run_refiner'

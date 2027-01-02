@@ -46,6 +46,7 @@ import logging
 import sys
 import time
 from refiner.logging_utils import setup_logging
+from refiner.runtime.env import state_path
 
 logger = logging.getLogger(__name__)
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -409,7 +410,7 @@ def _run_confluence_analysis(
 
     base_url = instance_cfg.get("jira_url") or "https://your-domain.atlassian.net"
     auth = get_credentials(instance_name)
-    out_path = output or "confluence_report.html"
+    out_path = output or state_path("confluence_report.html")
     analyze_space_and_write_report(
         base_url,
         auth,
@@ -507,7 +508,7 @@ def _run_jira_analysis(
 
     base_url = instance_cfg.get("jira_url") or "https://your-domain.atlassian.net"
     auth = get_credentials(instance_name)
-    out_path = output or "jira_report.html"
+    out_path = output or state_path("jira_report.html")
     analyze_jira_and_write_report(
         base_url=base_url,
         auth=auth,
@@ -992,7 +993,12 @@ def run(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--disable-confluence", action="store_true", help="Disable all Confluence-related operations")
     parser.add_argument("--verbose", "-v", action="store_true", help="Enable verbose status updates (INFO level)")
     parser.add_argument("--debug", "-d", action="store_true", help="Enable detailed debug logging (DEBUG level)")
-    parser.add_argument("--log-file", dest="log_file", default="refiner.log", help="Path to the log file (default: refiner.log)")
+    parser.add_argument(
+        "--log-file",
+        dest="log_file",
+        default=state_path("refiner.log"),
+        help="Path to the log file (default: refiner.log, in REFINER_STATE_DIR when that is set)",
+    )
     parser.add_argument("--emit-events", dest="emit_events", action="store_true", help="Emit machine-readable workflow events to stdout")
     parser.add_argument("--events-file", dest="events_file", help="Optional JSONL file to write workflow events")
 
@@ -1073,7 +1079,7 @@ def run(argv: Optional[List[str]] = None) -> int:
                 "topic_research",
                 _run_topic_research,
                 args.topic_research,
-                args.output or "researched_document.md",
+                args.output or state_path("researched_document.md"),
                 llm_provider=args.llm_provider,
                 llm_model=args.llm_model,
                 ollama_base_url=args.ollama_base_url,
@@ -1204,7 +1210,7 @@ def run(argv: Optional[List[str]] = None) -> int:
                 _run_jira_analysis,
                 projects=args.projects,
                 jql=args.jql,
-                output=(args.output or "jira_report.html"),
+                output=(args.output or state_path("jira_report.html")),
                 llm_provider=args.llm_provider,
                 llm_model=args.llm_model,
                 fallback_llm_provider=args.fallback_llm_provider,

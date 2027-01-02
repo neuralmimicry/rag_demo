@@ -24,7 +24,9 @@ import json
 import re
 import requests
 
-DEFAULT_CACHE_FILE = ".discovery_cache.json"
+from refiner.runtime.env import state_path
+
+DEFAULT_CACHE_FILE = state_path(".discovery_cache.json")
 
 
 @dataclass

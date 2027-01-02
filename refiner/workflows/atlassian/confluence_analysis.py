@@ -138,13 +138,14 @@ class _FallbackProvider:
 from refiner.llm_providers import get_provider, LLMProvider, LLMError, LLMQuotaError
 from refiner.atlassian_utils import PageInfo, ConfluenceClient, parse_atlassian_datetime as _parse_dt
 from refiner.refiner_ai_orchestration import build_workflow_provider
+from refiner.runtime.env import state_path
 
 
 # ----------------------------
 # Local caching for page bodies
 # ----------------------------
 
-CACHE_ROOT = ".confluence_cache"
+CACHE_ROOT = state_path(".confluence_cache")
 
 
 def _ensure_dir(path: str) -> None:

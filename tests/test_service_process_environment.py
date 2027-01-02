@@ -39,7 +39,11 @@ def test_image_closes_process_one_and_checks_it_as_the_service_user():
         if 'chmod 0711 "$f"' in step and "/usr/bin/tini" in step.split("for f in ", 1)[1].split(";", 1)[0].split()
     ]
     user = [i for i, step in enumerate(steps) if step == "USER ${APP_UID}:${APP_GID}"]
-    check = [i for i, step in enumerate(steps) if step == "RUN sh /app/container/check-init-environment.sh /usr/bin/tini --"]
+    check = [
+        i
+        for i, step in enumerate(steps)
+        if step.startswith("RUN set -eu; ") and " sh /app/container/check-init-environment.sh /usr/bin/tini --;" in step
+    ]
     assert len(closing) == len(user) == len(check) == 1
     assert closing[0] < user[0] < check[0]
     assert steps[-1].startswith(("LABEL", "ARG", "CMD", "ENTRYPOINT"))

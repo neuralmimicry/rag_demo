@@ -48,6 +48,7 @@ def webhook():
 import json
 from types import SimpleNamespace as NS
 from refiner.config_loader import load_config
+from refiner.runtime.env import state_path
 
 # Resolve configuration into module-level variables used by the rest of the code
 _CONFIG = load_config()
@@ -58,15 +59,15 @@ SEARCH_ENGINES = _CONFIG.get("search_engines", [])
 FIRST_INSTANCE = INSTANCES[0] if INSTANCES else {}
 JIRA_URL = FIRST_INSTANCE.get("jira_url", "https://neuralmimicry.atlassian.net")
 EXPECTED_ISSUE_TYPES = _CONFIG.get("issue_types", [])
-CSV_FILE_NAME = _CONFIG.get("data_files", {}).get("monthly_csv_prefix", "monthly_subtask_summary_data")
+CSV_FILE_NAME = state_path(_CONFIG.get("data_files", {}).get("monthly_csv_prefix", "monthly_subtask_summary_data"))
 PRIORITY_RANKING = _CONFIG.get("priority_ranking", {})
 ISSUE_RANKING = _CONFIG.get("issue_ranking", {})
 ENGINEER_NAMES_FILE = _CONFIG.get("data_files", {}).get("engineer_names", "engineer_names.csv")
-LEADERBOARD_FILE = _CONFIG.get("data_files", {}).get("leaderboard", "leaderboard.csv")
-TIMELINES_FILE = _CONFIG.get("data_files", {}).get("timelines", "timelines.csv")
-GANTT_FILE = _CONFIG.get("data_files", {}).get("gantt_projects", "gantt_projects.png")
-GANTT_HTML_FILE = _CONFIG.get("data_files", {}).get("gantt_html", "gantt_projects.html")
-KPI_HTML_FILE = _CONFIG.get("data_files", {}).get("kpis_html", "kpis.html")
+LEADERBOARD_FILE = state_path(_CONFIG.get("data_files", {}).get("leaderboard", "leaderboard.csv"))
+TIMELINES_FILE = state_path(_CONFIG.get("data_files", {}).get("timelines", "timelines.csv"))
+GANTT_FILE = state_path(_CONFIG.get("data_files", {}).get("gantt_projects", "gantt_projects.png"))
+GANTT_HTML_FILE = state_path(_CONFIG.get("data_files", {}).get("gantt_html", "gantt_projects.html"))
+KPI_HTML_FILE = state_path(_CONFIG.get("data_files", {}).get("kpis_html", "kpis.html"))
 CUSTOM_FIELDS = _CONFIG.get("custom_fields", {})
 OFFICE_HOURS = _CONFIG.get("office_hours", {})
 # Search behaviour configuration
@@ -93,7 +94,7 @@ _RFO = (os.getenv("RANK_FALLBACK") or SEARCH_CFG.get("rank_fallback", "created")
 RANK_FALLBACK = "updated" if _RFO == "updated" else "created"
 # Cache controls for paging and local query support
 ENABLE_CACHE = str(os.getenv("ENABLE_CACHE") or SEARCH_CFG.get("enable_cache", True)).lower() in ("1", "true", "yes")
-ISSUES_CACHE_FILE = (SEARCH_CFG.get("issues_cache") or ".issues_cache.jsonl").strip()
+ISSUES_CACHE_FILE = state_path((SEARCH_CFG.get("issues_cache") or ".issues_cache.jsonl").strip())
 PREFER_CACHE_FOR_FALLBACKS = str(os.getenv("PREFER_CACHE_FOR_FALLBACKS") or SEARCH_CFG.get("prefer_cache_for_fallbacks", True)).lower() in ("1", "true", "yes")
 CACHE_MAX_AGE_DAYS = int(os.getenv("CACHE_MAX_AGE_DAYS") or SEARCH_CFG.get("cache_max_age_days", 7) or 7)
 # Optional: iterate per project instead of querying all projects at once

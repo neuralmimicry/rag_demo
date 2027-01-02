@@ -31,13 +31,14 @@ from refiner.web_research import (
     is_youtube_url,
     search_web,
 )
+from refiner.runtime.env import state_path
 from refiner.skills_engine import build_skill_context, format_skill_directives
 from refiner.refiner_ai_orchestration import describe_provider, orchestrate_provider_candidates
 
 # Setup logging
 logger = logging.getLogger(__name__)
 
-RESEARCH_CACHE_ROOT = ".research_cache"
+RESEARCH_CACHE_ROOT = state_path(".research_cache")
 
 # Common placeholders that LLMs might hallucinate when they don't know the actual keys
 COMMON_PLACEHOLDERS = {

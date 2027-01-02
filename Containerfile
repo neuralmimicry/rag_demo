@@ -250,7 +250,10 @@ ENV DEBIAN_FRONTEND=noninteractive \
     REFINER_FRONTEND_HOST=0.0.0.0 \
     REFINER_FRONTEND_PORT=8080 \
     REFINER_JOB_DIR=/app/job_data \
-    REFINER_CAPABILITIES_REPORT_PATH=/app/data/capabilities_report.json
+    REFINER_CAPABILITIES_REPORT_PATH=/app/data/capabilities_report.json \
+    REFINER_STATE_DIR=/tmp/refiner/state \
+    REFINER_SKILLS_INDEX_PATH=/tmp/refiner/state/skills \
+    REFINER_PYTHON=/opt/venv/bin/python-service
 
 WORKDIR ${APP_HOME}
 
@@ -322,9 +325,15 @@ COPY --from=builder /usr/local/bin/nvidia-smi /usr/local/bin/nvidia-smi
 COPY --from=rust-toolchain /usr/local/cargo/bin /usr/local/cargo/bin
 COPY --from=rust-toolchain /usr/local/rustup /usr/local/rustup
 
+# The code belongs to root and the service cannot write to it. What it writes
+# goes to the job folder, its home and /tmp/refiner. Its own processes use an
+# interpreter that it cannot read, for the same reason as tini above; a job's
+# commands use the ordinary `python`.
 RUN set -eux; \
-    mkdir -p "${CARGO_HOME}"; \
-    chown -R "${APP_UID}:${APP_GID}" "${APP_HOME}" "${CARGO_HOME}" /tmp/refiner; \
+    install -m 0711 "$(readlink -f "${VIRTUAL_ENV}/bin/python")" "${REFINER_PYTHON}"; \
+    mkdir -p "${CARGO_HOME}" "${REFINER_JOB_DIR}" "${REFINER_STATE_DIR}"; \
+    chmod -R go-w "${APP_HOME}"; \
+    chown -R "${APP_UID}:${APP_GID}" "${REFINER_JOB_DIR}" "${CARGO_HOME}" /tmp/refiner; \
     rustc --version; \
     cargo --version; \
     cargo fmt --version
@@ -336,8 +345,13 @@ VOLUME ["/app/job_data"]
 
 USER ${APP_UID}:${APP_GID}
 
-# The build fails if the service's own user could read process 1's environment.
-RUN sh /app/container/check-init-environment.sh /usr/bin/tini --
+# The build fails if the service's own user could read the environment of
+# process 1 or of the service, or write to the code.
+RUN set -eu; \
+    sh /app/container/check-init-environment.sh /usr/bin/tini --; \
+    sh /app/container/check-init-environment.sh "${REFINER_PYTHON}" -c 'import subprocess, sys; import flask, refiner.runtime.env; subprocess.run(sys.argv[1:])'; \
+    sh /app/container/check-code-folder.sh "${APP_HOME}" "${REFINER_JOB_DIR}"; \
+    sh /app/container/check-code-folder.sh "${VIRTUAL_ENV}"
 
 # Health check the local API endpoint. The long start period allows for slower
 # first starts on CPU-only or constrained single-node environments.
